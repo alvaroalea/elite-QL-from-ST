@@ -16,6 +16,8 @@
 
 	include "macros.m68"
 
+	xref draw_planet_surface,check_sights
+	xref random
 	xref set_colour,polygon,circle,c_line,c_plotxy,explode_vectors
 	xref solid_polygon,line
 	xref calc_yvector,transform
@@ -30,7 +32,6 @@
 	q_vars special
 
 exp_colour: rs.w 1 ; colour of explosion points
-ai_laser_colour: rs.w 1 ; normal AI beam colour cached for the current flight
 
 	q_end_vars special
 
@@ -52,6 +53,8 @@ ai_laser_colour: rs.w 1 ; normal AI beam colour cached for the current flight
 
 	q_subr draw_point,global
 
+	cmp.w #log_departure_cloud,logic(a5)
+	beq draw_departure_cloud
 	cmp #hyp_circle,d0 ; hyperspace circle ?
 ; Quelo: 	if <eq> then.s						yes
 	bne.s q_special_m68_1
@@ -75,6 +78,10 @@ q_special_m68_1:
 .planet_grey:
 	moveq #lgt_grey,d0
 .planet_visible:
+	cmp #yellow,d0
+	bne.s .planet_ready
+	moveq #red,d0
+.planet_ready:
 	bra.s q_special_m68_4
 q_special_m68_3:
 	cmp #sun,d0 ; sun ?
@@ -95,12 +102,28 @@ q_special_m68_8:
 q_special_m68_6:
 q_special_m68_4:
 q_special_m68_2:
+	tst.w shield_flash(a5)
+	ble.s .point_colour
+	cmp.w #3,scr_radius(a5) ; radius-1: leave the grey dot and cross unchanged
+	blo.s .point_colour
+	moveq #lgt_blue,d0 ; the larger distant sphere can show a shield flash
+	cmp.w #thargoid,type(a5)
+	beq.s .alien_point
+	cmp.w #thargon,type(a5)
+	bne.s .point_colour
+.alien_point:
+	moveq #orange,d0
+.point_colour:
 	jsr set_colour
 	movem centre_x(a5),d5/d6 ; draw a solid circle
 	move scr_radius(a5),d7
 	q_dec d7
 	jsr circle
 	clr sun_flare(a6) ; clear flare flag
+	cmp.w #planet,type(a5)
+	bne.s .no_surface
+	jsr draw_planet_surface
+.no_surface:
 
 	q_ret return
 
@@ -118,6 +141,35 @@ q_special_m68_2:
 
 * Regs: ?
 * Subr: ?
+
+
+; Two solid concentric circles: blue rim and lighter half-radius centre.
+; Re-project after logic changed the world radius earlier in this frame.
+    q_subr draw_departure_cloud,global
+    tst.w obj_rad(a5)
+    beq.s .done
+    jsr check_sights
+    tst.w scr_radius(a5)
+    ble.s .done
+    clr.w sun_flare(a6)
+    moveq #drk_blue,d0
+    jsr set_colour
+    movem.w centre_x(a5),d5/d6
+    move.w scr_radius(a5),d7
+    subq.w #1,d7
+    jsr circle
+    move.w scr_radius(a5),d7
+    subq.w #1,d7
+    lsr.w #1,d7
+    beq.s .done
+    move.w d7,-(sp)
+    moveq #mid_blue,d0
+    jsr set_colour
+    move.w (sp)+,d7
+    movem.w centre_x(a5),d5/d6
+    jmp circle
+.done:
+    rts
 
 	q_subr draw_explosion,global
 
@@ -178,68 +230,6 @@ q_special_m68_15:
 	q_next 1 ; next point
 
 	q_ret
-
-
-; Two thin, jagged electrical arcs cross the flight viewport for the bomb's
-; sound lifetime. MAIN draws a new pair after CLEAR_IMAGE on every frame.
-; Coordinates are physical viewport pixels; the native ST raster keeps both
-; arcs inside the cockpit window.
-; No game RNG calls: this cosmetic effect cannot change encounters or combat.
-; All registers and the caller's colour are preserved.
-	q_subr draw_bomb_discharge,global
-
-	tst bomb_flash_ticks(a6)
-	beq .done
-	tst cockpit_on(a6)
-	beq .done
-	tst docked(a6)
-	bne .done
-	tst game_over(a6)
-	bne .done
-	movem.l d0-d7/a0-a5,-(sp)
-	move.l colour_ptr(a6),-(sp)
-	subq.l #4,sp
-	move.l sp,a4 ; previous vertex: physical x,y
-	moveq #lgt_blue,d0
-	jsr set_colour
-	bsr .bolt
-	bsr .bolt
-	addq.l #4,sp
-	move.l (sp)+,colour_ptr(a6)
-	movem.l (sp)+,d0-d7/a0-a5
-.done:
-	rts
-
-.bolt:
-	move.w #x_left,(a4)
-	bsr .height
-	move.w d3,2(a4)
-	moveq #7,d7
-.segment:
-	move.w (a4),d2
-	add.w #x_size/8,d2
-	cmp.w #x_left+x_size-1,d2
-	bls.s .inside
-	move.w #x_left+x_size-1,d2
-.inside:
-	bsr .height
-	movem.w (a4),d0-d1
-	movem.w d2-d3,(a4)
-	jsr line ; native LINE preserves D7 and A4
-	dbra d7,.segment
-	rts
-
-.height:
-	moveq #0,d3
-	move.w bomb_flash_seed(a6),d3
-	mulu #25173,d3
-	add.w #13849,d3
-	move.w d3,bomb_flash_seed(a6)
-	and.l #$ffff,d3
-	mulu #y_size-2*(y_size/12),d3
-	swap d3
-	add.w #y_top+y_size/12,d3 ; leave a small margin at top and bottom
-	rts
 
 
 * ---- BBC-STYLE SCREEN-SPACE LASERS ----
@@ -334,21 +324,92 @@ laser_colours:
 	lea 3*node_len(sp),sp
 	rts
 
-; Refresh only on station launch or completed hyperspace/galactic jump.
-; Preserve all registers; drawing never recomputes this from a changing rating.
-	q_subr init_ai_laser_colour,global
+; A4 new ship. Store its laser once; copying/reusing a slot rerolls it.
+; The loadout is encoded by base power (0 = none, 5/9/11 = Pulse/Beam/Military).
+; All registers preserved. Rating changes never alter an existing ship.
+	q_subr init_ship_laser,global
+	movem.l d0-d1,-(sp)
+	move.w #military_damage,ai_laser_loadout(a4)
+	cmp.w #constr,type(a4)
+	beq .done
+	move.w #beam_damage,ai_laser_loadout(a4)
+	cmp.w #cougar,type(a4)
+	beq.s .done
+	cmp.w #thargoid,type(a4)
+	beq.s .done
+	cmp.w #thargon,type(a4)
+	beq.s .thargon
+; One unbiased percentile is equivalent to the 10/30/50% upgrade roll
+; followed by 70% Beam / 30% Military: totals 90/7/3, 70/21/9, 50/35/15.
+	bsr ai_laser_roll
+	moveq #50,d1
+	cmp.w #6,rating(a6)
+	bhs.s .pulse_check
+	moveq #70,d1
+	cmp.w #3,rating(a6)
+	bhs.s .pulse_check
+	moveq #90,d1
+.pulse_check:
+	move.w #pulse_damage,ai_laser_loadout(a4)
+	cmp.w #viper,type(a4) ; police replace Pulse with Beam, without another roll
+	bne.s .pulse_ready
+	move.w #beam_damage,ai_laser_loadout(a4)
+.pulse_ready:
+	cmp.w d1,d0
+	blo.s .done
+	moveq #85,d1
+	cmp.w #6,rating(a6)
+	bhs.s .beam_check
+	moveq #91,d1
+	cmp.w #3,rating(a6)
+	bhs.s .beam_check
+	moveq #97,d1
+.beam_check:
+	move.w #beam_damage,ai_laser_loadout(a4)
+	cmp.w d1,d0
+	blo.s .done
+	move.w #military_damage,ai_laser_loadout(a4)
+	bra.s .done
+.thargon:
+; Aliens ignore rating: Thargoid Beam above, Thargon Pulse; both light blue.
+	move.w #pulse_damage,ai_laser_loadout(a4)
+.done:
+	movem.l (sp)+,d0-d1
+	rts
 
-	move.l d0,-(sp)
+; D0.w uniform 0..99, D1 clobbered. Discard 200..255 instead of biasing
+; the first 56 outcomes with modulo 100. Two byte values per percentile.
+	q_subr ai_laser_roll,global
+.retry:
+	jsr random
+	cmp.w #200,d0
+	bhs.s .retry
+	cmp.w #100,d0
+	blo.s .done
+	sub.w #100,d0
+.done:
+	rts
+
+; A5 shooter -> D0 base power, shared by player and NPC damage paths.
+	q_subr ai_laser_power,global
+	move.w ai_laser_loadout(a5),d0
+	rts
+
+; A5 shooter -> D0 palette index. Colour and damage use the same loadout.
+	q_subr ai_laser_palette,global
+	moveq #lgt_blue,d0
+	cmp.w #thargoid,type(a5)
+	beq.s .done
+	cmp.w #thargon,type(a5)
+	beq.s .done
 	moveq #white,d0
-	cmp.w #6,rating(a6) ; Dangerous through Elite
-	bhs.s .store
+	cmp.w #military_damage,ai_laser_loadout(a5)
+	beq.s .done
 	moveq #orange,d0
-	cmp.w #3,rating(a6) ; Average through Competent
-	bhs.s .store
-	moveq #red,d0 ; Harmless through Poor
-.store:
-	move.w d0,ai_laser_colour(a6)
-	move.l (sp)+,d0
+	cmp.w #beam_damage,ai_laser_loadout(a5)
+	beq.s .done
+	moveq #red,d0
+.done:
 	rts
 
 ; Render an enemy's shot with its ship, so nearer ships can cover it and the
@@ -367,18 +428,7 @@ laser_colours:
 	tst.l this_zpos(a5)
 	ble .done
 	movem.l d0-d7/a0-a5,-(sp)
-; Thargoids and Thargons always use light blue, independent of player rating.
-	moveq #lgt_blue,d0
-	cmp.w #thargoid,type(a5)
-	beq.s .laser_colour
-	cmp.w #thargon,type(a5)
-	beq.s .laser_colour
-; Constrictor stays white; other ships keep the colour selected for this flight.
-	moveq #white,d0
-	cmp.w #constr,type(a5)
-	beq.s .laser_colour
-	move.w ai_laser_colour(a6),d0
-.laser_colour:
+	bsr ai_laser_palette
 	jsr set_colour
 	jsr calc_yvector
 	move.w gun_node(a5),d0
@@ -496,6 +546,13 @@ laser_colours:
 .fallback:
     moveq #lgt_grey,d0
 .store:
+    cmp.w #yellow,d0
+    beq.s .red
+    cmp.w #pulse,d0 ; legacy UI brown
+    bne.s .store_colour
+.red:
+    moveq #red,d0
+.store_colour:
     move.w d0,obj_colour(a4)
     movem.l (sp)+,d0-d1/a0
     rts

@@ -1,3 +1,4 @@
+	xref courier_find_target
 	include "common.def"
 ; Ported from src_orig/asm/galaxy.m68; edit this copy.
 ;	@@@@	 @@   @@@@		 @@   @@   @@  @@  @@
@@ -27,7 +28,7 @@
 	xref input_line,str_compare,buy_cargo,sell_cargo,wait_key,data,hold_clock
 	xref equip_ship,init_cursor,hide_cursor,status,data,restore_cursor
 	xref options,disk,inventory,market_prices,launch,error_box
-	xref check_docked,str_cat
+	xref check_docked,str_cat,sqrt
 
 ; ---- LOCAL CONSTANTS ----
 
@@ -66,53 +67,6 @@ done: rs.w 1 ; lines done bit flags
 this_planet: rs.w 1 ; current planet # (scanning)
 
 	q_end_vars galaxy
-
-
-; ****************************************************
-; **												**
-; ** RANGE_PLOT - PLOT A RANGE CIRCLE PIXEL (MACRO) **
-; **												**
-; ****************************************************
-
-; Plots a pixel in either the local or galactic range circles.
-
-; Syntax: RANGE_PLOT subr,x_sign,x_coord,y_sign,y_coord
-
-; Where:  subr		= plot routine prefix (l or g)
-;		  x_sign	= sign of x coord (+/-1)
-;		  x_offset	= coord to use for x offset (x or y)
-;		  y_sign	= sign of y coord (+/-1)
-;		  y_offset	= coord to use for y offset (x or y)
-
-; Entry: (D4,D5) = x,y coords (top right quadrant)
-; Exit:  None
-
-; Regs: ?
-; Subr: ?
-
-range_plot macro
-
-	ifc '\3','x' ; setup x coord
-	move d3,d0
-	endc
-	ifc '\3','y'
-	move d4,d0
-	endc
-	ifc '\5','x' ; setup y coord
-	move d3,d1
-	endc
-	ifc '\5','y'
-	move d4,d1
-	endc
-	ifc '\2','-' ; negate if required
-	neg d0
-	endc
-	ifc '\4','-'
-	neg d1
-	endc
-	bsr \1_circle_plot ; plot point
-
-	endm
 
 
 ; ************************************************
@@ -544,6 +498,8 @@ q_galaxy_m68_11:
 
 	q_subr gen_prices,global
 
+	clr.w route_count(a6) ; a new system or commander invalidates the old route
+
 	move current(a6),d0 ; generate planet details
 	bsr get_planet_info
 	lea cplanet(a6),a0 ; copy into system planet record
@@ -650,6 +606,8 @@ q_galaxy_m68_20:
 	q_pop d7 ; next planet
 	q_next 1
 	bsr g_range_circle ; draw range circle
+	moveq #0,d7
+	bsr route_draw
 	lea galactic_chart_table(pc),a0 ; initialise cursor
 	jsr init_cursor ; initialise cross hair-cursor
 	tst witch_space(a6) ; draw cross-hair cursor
@@ -685,122 +643,25 @@ q_galaxy_m68_22:
 
 	q_subr g_range_circle
 
-	moveq #red,d0 ; plot circle in red
+	moveq #red,d0
 	jsr set_colour
-	move.l scr_base(a6),d0 ; save current screen base
-	q_push.l d0
-	move.l flip_screen(a6),d7 ; flip to other screen
-	eor.l d7,d0
-	move.l d0,scr_base(a6)
-	move.l d0,a0 ; clear VRAM
-	q_loop 1,32000/4
-	clr.l (a0)+
-	q_next 1
-	clr d3 ; x = 0
-	move equip+fuel(a6),d4 ; y = radius = fuel/4
-	lsr #2,d4
-	move d4,circle_rad(a6)
-	move d4,d5 ; d = 3-2*radius
-	add d5,d5
-	subq #3,d5
-	neg d5
-q_galaxy_m68_23:
-	range_plot g,+,x,+,y ; plot 8 points of the circle using
-	range_plot g,+,y,+,x ; eight way symmetry
-	range_plot g,+,y,-,x
-	range_plot g,+,x,-,y
-	range_plot g,-,x,-,y
-	range_plot g,-,y,-,x
-	range_plot g,-,y,+,x
-	range_plot g,-,x,+,y
-	tst d5 ; d < 0 ?
-; Quelo: 		if <mi> then.s					yes
-	bpl.s q_galaxy_m68_25
-	move d3,d0 ; d = d + 4*x + 6
-	asl #2,d0
-	add d0,d5
-	addq #6,d5
-	bra.s q_galaxy_m68_26
-q_galaxy_m68_25:
-	move d3,d0 ; d = d + 4*(x - y) + 10
-	sub d4,d0
-	asl #2,d0
-	add d0,d5
-	add #10,d5
-	q_dec d4 ; --y
-q_galaxy_m68_26:
-	q_inc d3 ; ++x
-	cmp d4,d3
-	ble q_galaxy_m68_23
-q_galaxy_m68_24:
-	lea range_spr(a6),a4 ; point to range sprite record
-	move circle_rad(a6),d0 ; calculate pixel width (and depth)
-	add d0,d0
-	q_inc d0
-	move d0,d1 ; calculate word width
-	q_dec d1
-	lsr #4,d1
-	q_inc d1
-	move.l scr_base(a6),a0 ; source = screen base
-	lea 16000(a0),a1 ; destn  = screen base + 16000
-	move.l a1,data_ptr(a4) ; set sprite data pointer
-	move d1,(a1)+ ; store width and depth
-	move d0,(a1)+
-	q_dec d0 ; adjust counts for DBRA
-	q_dec d1
-	q_loop 1 ; loop for each pixel line
-	q_push.l a0 ; save source screen ptr
-	move d1,d7 ; loop for each word
-	q_loop 2
-	move 0(a0),d2 ; build mask
-	or 2(a0),d2
-	or 4(a0),d2
-	or 6(a0),d2
-	not d2
-	move d2,(a1)+ ; store mask
-	q_loop 3,d6,4 ; store four planes
-	move (a0)+,(a1)+
-	q_next 3,d6
-	q_next 2 ; next word
-	q_pop.l a0 ; next pixel line
-	add #160,a0
-	q_next 1,d0
-	tst witch_space(a6) ; witch space ?
-; Quelo: 	if <eq> then.s						no
-	bne.s q_galaxy_m68_27
-	movem splanet+xcoord(a6),d0/d1 ; get planet coords
-	bra.s q_galaxy_m68_28
-q_galaxy_m68_27:
-	movem witch_x(a6),d0/d1 ; get witch space coords
-q_galaxy_m68_28:
-	bsr conv_gal_scr ; convert to screen coords
-	sub circle_rad(a6),d0 ; position sprite
-	sub circle_rad(a6),d1
-	move d0,sp_xpos(a4)
-	move d1,sp_ypos(a4)
-	q_pop.l scr_base(a6) ; restore screen base
-	jmp draw_sprite ; draw the sprite and return
-
-
-; ************************************************
-; **											**
-; ** G_CIRCLE_PLOT - PLOT A POINT OF THE CIRCLE **
-; **											**
-; ************************************************
-
-; Plots a single pixel in the galactic chart range circle.
-
-; Entry: (D0,D1) = x,y coords (0,0 centre)
-; Exit:  None
-
-; Regs:  ?
-; Subr:  ?
-
-	q_subr g_circle_plot
-
-	add circle_rad(a6),d0 ; convert to screen coords
-	add circle_rad(a6),d1
-	jmp plotxy ; plot point and exit
+	bsr range_origin
+	bsr conv_gal_scr
+	movem.w d0/d1,cent_x(a6)
+	bsr range_radius
+	move.w d4,d0 ; project each axis with the same scale as the stars
+	mulu #text_width,d0
+	divu #gal_width,d0
+	mulu d0,d0
+	swap d0
+	move.w d0,d5
+	move.w d4,d0
+	mulu #text_depth,d0
+	divu #gal_depth,d0
+	mulu d0,d0
+	swap d0
+	move.w d0,d6
+	bra range_outline
 
 
 ; ***************************************
@@ -851,6 +712,7 @@ q_galaxy_m68_35:
 q_galaxy_m68_36:
 q_galaxy_m68_34:
 	move d0,middle_planet(a6) ; save planet at middle
+local_chart_repaint:
 	jsr prepare_text ; prepare display
 	lea text4(pc),a0 ; print heading
 	moveq #title_y,d1
@@ -880,14 +742,16 @@ q_galaxy_m68_38:
 	move (a0)+,d0 ; get planet #
 	bsr label_planet ; label the planet
 	q_next 1
-	move middle_planet(a6),d0 ; current planet at middle ?
-	cmp current(a6),d0
-	q_call eq,l_range_circle ; yes, draw circle
+	bsr l_range_circle ; always show the actual departure range
+	tst.w route_refresh(a6) ; repaint must not select a different target
+	bne.s q_galaxy_m68_39
 	tst found(a6) ; required planet found ?
 ; Quelo: 	if <eq> then.s						no
 	bne.s q_galaxy_m68_39
 	bsr home_cursor ; home the cursor
 q_galaxy_m68_39:
+	moveq #1,d7
+	bsr route_draw
 	jsr init_cursor ; initialise cross hair-cursor
 	tst witch_space(a6) ; draw cross-hair cursor
 ; Quelo: 	if <eq> then.s
@@ -971,6 +835,7 @@ q_galaxy_m68_49:
 q_galaxy_m68_53:
 q_galaxy_m68_50:
 q_galaxy_m68_44:
+	bsr route_selection_changed
 	tst cockpit_on(a6) ; cockpit displayed ?
 ; Quelo: 	if <eq> then.s						no
 	bne.s q_galaxy_m68_55
@@ -1004,46 +869,107 @@ q_galaxy_m68_55:
 
 	q_subr l_range_circle
 
-	clr d3 ; x = 0
-	move equip+fuel(a6),d4 ; calculate radius
-	mulu #text_depth,d4
-	divu #8*y_range,d4
-	move d4,circle_rad(a6)
-	move d4,d5 ; d = 3-2*radius
-	add d5,d5
-	subq #3,d5
-	neg d5
-q_galaxy_m68_57:
-	range_plot l,+,x,+,y ; plot 8 points of the circle using
-	range_plot l,+,y,+,x ; eight way symmetry
-	range_plot l,+,y,-,x
-	range_plot l,+,x,-,y
-	range_plot l,-,x,-,y
-	range_plot l,-,y,-,x
-	range_plot l,-,y,+,x
-	range_plot l,-,x,+,y
-	tst d5 ; d < 0 ?
-; Quelo: 		if <mi> then.s					yes
-	bpl.s q_galaxy_m68_59
-	move d3,d0 ; d = d + 4*x + 6
-	asl #2,d0
-	add d0,d5
-	addq #6,d5
-	bra.s q_galaxy_m68_60
-q_galaxy_m68_59:
-	move d3,d0 ; d = d + 4*(x - y) + 10
-	sub d4,d0
-	asl #2,d0
-	add d0,d5
-	add #10,d5
-	q_dec d4 ; --y
-q_galaxy_m68_60:
-	q_inc d3 ; ++x
-	cmp d4,d3
-	ble q_galaxy_m68_57
-q_galaxy_m68_58:
+	moveq #white,d0
+	jsr set_colour
+	bsr range_origin
+	bsr l_conv_gal_scr ; actual location, independently of the map centre
+	movem.w d0/d1,cent_x(a6)
+	bsr range_radius
+	move.w d4,d0
+	mulu #text_depth,d0
+	divu #2*y_range,d0
+	mulu d0,d0
+	swap d0
+	move.w d0,d5
+	move.w d0,d6
+	bra range_outline
 
-	q_ret
+; The jump check uses 4*floor(sqrt(dx*dx+dy*dy)). Its inclusive integer
+; squared-distance limit is (floor(fuel/4)+1)^2-1, not (fuel/4)^2.
+; D4 = that radius in 8.8 galactic units; no gameplay/fuel changes.
+	q_subr range_radius
+	moveq #0,d0
+	move.w equip+fuel(a6),d0
+	lsr.w #2,d0
+	addq.w #1,d0
+	mulu d0,d0
+	subq.l #1,d0
+	lsl.l #8,d0
+	lsl.l #8,d0
+	jsr sqrt
+	move.w d2,d4
+	rts
+
+; Use the real departure location even while browsing another system.
+	q_subr range_origin
+	movem.w splanet+xcoord(a6),d0/d1
+	tst.w witch_space(a6)
+	beq.s .done
+	movem.w witch_x(a6),d0/d1
+.done:
+	rts
+
+; D5/D6 = squared logical screen radii. Trace rows and columns so the
+; steep and shallow arcs both stay connected, rounding to the nearest dot.
+; Reuse chart scratch fields after planet labels have been completed.
+	q_subr range_outline
+	clr.w circle_x(a6) ; first pass: rows; second pass: columns
+	tst.w d6
+	bne.s .pass
+	moveq #0,d0
+	moveq #0,d1
+	bra l_circle_plot ; zero fuel: only the origin, never a division by zero
+.pass:
+	moveq #0,d4
+.row:
+	move.w d4,d0
+	mulu d0,d0
+	moveq #0,d1
+	move.w d6,d1
+	sub.l d0,d1
+	bmi.s .next_pass
+	mulu d5,d1
+	divu d6,d1
+	moveq #0,d0
+	move.w d1,d0
+	lsl.l #2,d0
+	jsr sqrt
+	addq.w #1,d2
+	lsr.w #1,d2 ; round sqrt to the nearest screen coordinate
+	move.w d2,d3
+	move.w d3,d0
+	move.w d4,d1
+	bsr range_point
+	move.w d3,d0
+	neg.w d0
+	move.w d4,d1
+	bsr range_point
+	move.w d3,d0
+	move.w d4,d1
+	neg.w d1
+	bsr range_point
+	move.w d3,d0
+	neg.w d0
+	move.w d4,d1
+	neg.w d1
+	bsr range_point
+	addq.w #1,d4
+	bra.s .row
+.next_pass:
+	tst.w circle_x(a6)
+	bne.s .done
+	move.w #1,circle_x(a6)
+	exg d5,d6
+	bra .pass
+.done:
+	rts
+
+	q_subr range_point
+	tst.w circle_x(a6)
+	beq.s .plot
+	exg d0,d1
+.plot:
+	bra l_circle_plot
 
 
 ; *********************************************
@@ -1062,8 +988,16 @@ q_galaxy_m68_58:
 
 	q_subr l_circle_plot
 
-	add #middle_x,d0 ; centre coords
-	add #middle_y,d1
+	add.w cent_x(a6),d0
+	add.w cent_y(a6),d1
+	cmp.w #text_left,d0
+	blt .outside
+	cmp.w #text_right,d0
+	bgt .outside
+	cmp.w #text_top,d1
+	blt .outside
+	cmp.w #text_bottom,d1
+	bgt .outside
 	bsr dot_to_addr ; get screen address
 	and #15,d0 ; get plot bit mask
 	asl #2,d0
@@ -1075,8 +1009,7 @@ q_galaxy_m68_58:
 	q_ret ne ; yes, return
 	move.l d0,d1 ; build clear mask
 	not.l d1
-	lea colour_masks(pc),a1 ; index into colour line masks
-	lea white*8(a1),a1
+	move.l colour_ptr(a6),a1 ; local white or galactic red
 	and.l d1,(a0) ; clear current plane #0 and #1
 	move.l (a1)+,d2 ; plot pixel in plane #0 and #1
 	and.l d0,d2
@@ -1086,6 +1019,7 @@ q_galaxy_m68_58:
 	and.l d0,d2
 	or.l d2,(a0)
 
+.outside:
 	q_ret
 
 
@@ -1754,6 +1688,7 @@ q_galaxy_m68_89:
 	bsr l_lock_on ; lock onto nearest planet
 	bsr l_centre_cursor
 q_galaxy_m68_90:
+	bsr route_selection_changed
 	jsr clear_input ; clear command window
 	jsr hide_cursor ; remove cursor
 	move req_planet(a6),d0 ; print planet's name
@@ -1795,6 +1730,7 @@ q_galaxy_m68_90:
 	bra local_chart ; display local chart
 q_galaxy_m68_93:
 	bsr l_lock_on ; lock onto nearest planet
+	bsr route_validate
 	jmp data ; print data on planet
 
 
@@ -1812,14 +1748,52 @@ q_galaxy_m68_93:
 ; Regs: ?
 ; Subr: ?
 
+; W selects the delivery destination on either chart, including a distant
+; target outside the local view. Do not snap it back to a visible neighbour.
+; Outside the charts W only beeps; V owns the 3D version/credits scroll.
+    q_subr courier_chart_key,global
+    move.w disp_type(a6),d0
+    cmp.w #disp_galactic,d0
+    beq.s .chart
+    cmp.w #disp_local,d0
+    beq.s .chart
+    bra beep
+.chart:
+    tst.w count_down(a6)
+    bne.s .done
+    tst.w courier_reward(a6)
+    beq.s .no_contract
+    jsr courier_find_target
+    tst.w d0
+    bmi.s .done
+    move.w d0,req_planet(a6)
+    cmp.w #disp_local,disp_type(a6)
+    beq.s .local
+    bsr g_centre_cursor
+    bra q_galaxy_m68_90
+.local:
+    bsr l_centre_cursor
+    bra q_galaxy_m68_90
+.no_contract:
+    tst.w docked(a6)
+    beq beep
+    jsr clear_input
+    lea courier_docked_text(pc),a0
+    jmp print_string ; immediate feedback: no modal message or clock wait
+.done:
+    rts
+
 	q_subr disp_distance,global
 
 	move disp_type(a6),d0 ; print distance if local or galactic
 	cmp #disp_galactic,d0 ; charts displayed
-	beq s_planet
+	beq.s .galactic
 	cmp #disp_local,d0
 	beq s_planet
 	bra beep ; error - beep and return
+.galactic:
+	moveq #0,d0 ; S_PLANET expects 0 for galactic, not DISP_GALACTIC (1)
+	bra s_planet
 
 
 ; *************************
@@ -1922,6 +1896,306 @@ q_galaxy_m68_96:
 
 ; Regs: D0 corrupt.
 ; Subr: FX
+
+
+; K is a chart-only command. X retains its cockpit pitch control.
+    q_subr route_chart_key,global
+    cmp.w #disp_galactic,disp_type(a6)
+    beq.s .chart
+    cmp.w #disp_local,disp_type(a6)
+    bne.s .done
+.chart:
+    tst.w route_count(a6) ; K toggles an existing route off without searching
+    beq.s .find
+    clr.w route_count(a6)
+    bra route_redraw
+.find:
+    bsr route_find
+    move.w d0,-(sp)
+    bsr route_redraw
+    tst.w (sp)+
+    beq beep
+.done:
+    rts
+
+; Breadth-first search guarantees the fewest jumps, with a full player hull
+; tank at every stop. Equal-length paths use ascending system-number order.
+; Preserve navigation state and procedural seeds; do not consume gameplay RNG.
+; D0 = 1 on success (including a zero-hop route), otherwise 0.
+    q_subr route_find
+    movem.l d1-d7/a0-a5,-(sp)
+    move.l rseed1(a6),-(sp)
+    move.w rseed3(a6),-(sp)
+    move.w this_planet(a6),-(sp)
+    clr.w route_count(a6)
+    tst.w witch_space(a6) ; there is no departure planet in witch space
+    bne .failed
+    move.w current(a6),d0
+    cmp.w #256,d0
+    bhs .failed
+    move.w d0,route_source(a6)
+    move.w req_planet(a6),d0
+    cmp.w #256,d0
+    bhs .failed
+    move.w d0,route_target(a6)
+    move.l gal_seed(a6),route_seed(a6)
+    move.w gal_seed+4(a6),route_seed+4(a6)
+    move.w hull_fuel(a6),d0
+    move.w d0,route_fuel(a6)
+    lsr.w #2,d0
+    addq.w #1,d0
+    mulu d0,d0
+    subq.l #1,d0
+    move.l d0,route_limit(a6) ; exact 4*floor(sqrt(distance squared)) rule
+
+    bsr first_planet
+    lea route_coords(a6),a2
+    move.w #255,d7
+.positions:
+    bsr gen_position
+    move.w d0,(a2)+
+    move.w d1,(a2)+
+    dbra d7,.positions
+    lea route_coords(a6),a2
+    lea route_parent(a6),a3
+    move.w #255,d7
+    moveq #-1,d0
+.clear:
+    move.w d0,(a3)+
+    dbra d7,.clear
+    lea route_parent(a6),a3
+    lea route_queue(a6),a4
+    move.w route_source(a6),d5
+    move.w d5,d0
+    add.w d0,d0
+    move.w d5,(a3,d0.w) ; mark the origin visited before expanding it
+    move.w d5,(a4)
+    cmp.w route_target(a6),d5
+    beq .found
+    moveq #0,d6 ; queue head/tail are byte offsets, at most 512
+    moveq #2,d7
+.dequeue:
+    cmp.w d7,d6
+    beq .failed
+    move.w (a4,d6.w),d5
+    addq.w #2,d6
+    move.w d5,d0
+    lsl.w #2,d0
+    move.w (a2,d0.w),d2
+    move.w 2(a2,d0.w),d3
+    moveq #0,d4
+    move.l a2,a0
+.neighbour:
+    tst.w (a3,d4.w)
+    bpl.s .next
+    move.w (a0),d0
+    sub.w d2,d0
+    muls d0,d0
+    cmp.l route_limit(a6),d0
+    bhi.s .next
+    move.w 2(a0),d1
+    sub.w d3,d1
+    muls d1,d1
+    add.l d1,d0
+    cmp.l route_limit(a6),d0
+    bhi.s .next
+    move.w d5,(a3,d4.w) ; each system enters the queue at most once
+    move.w d4,d0
+    lsr.w #1,d0
+    move.w d0,(a4,d7.w)
+    addq.w #2,d7
+    cmp.w route_target(a6),d0
+    beq.s .found
+.next:
+    addq.l #4,a0
+    addq.w #2,d4
+    cmp.w #512,d4
+    bne .neighbour
+    bra .dequeue
+.found:
+    move.w route_target(a6),d0
+    moveq #0,d1
+.path:
+    move.w d0,(a4)+ ; reuse the exhausted queue for destination-to-origin nodes
+    addq.w #1,d1
+    cmp.w route_source(a6),d0
+    beq.s .complete
+    add.w d0,d0
+    move.w (a3,d0.w),d0
+    bra.s .path
+.complete:
+    move.w d1,route_count(a6)
+    moveq #1,d0
+    bra.s .return
+.failed:
+    moveq #0,d0
+.return:
+    move.w (sp)+,this_planet(a6)
+    move.w (sp)+,rseed3(a6)
+    move.l (sp)+,rseed1(a6)
+    movem.l (sp)+,d1-d7/a0-a5
+    rts
+
+; Keep the planned endpoint independent of selection; invalidate only when
+; the actual departure context changes.
+; D0 = 1 only when an existing route was invalidated.
+    q_subr route_validate
+    moveq #0,d0
+    tst.w route_count(a6)
+    beq.s .done
+    tst.w witch_space(a6)
+    bne.s .clear
+    move.w current(a6),d0
+    cmp.w route_source(a6),d0
+    bne.s .clear
+    move.w hull_fuel(a6),d0
+    cmp.w route_fuel(a6),d0
+    bne.s .clear
+    move.l gal_seed(a6),d0
+    cmp.l route_seed(a6),d0
+    bne.s .clear
+    move.w gal_seed+4(a6),d0
+    cmp.w route_seed+4(a6),d0
+    bne.s .clear
+    moveq #0,d0
+.done:
+    rts
+.clear:
+    clr.w route_count(a6)
+    moveq #1,d0
+    rts
+
+; Selection preserves the route. Repaint only if its departure context changed.
+    q_subr route_selection_changed
+    movem.l d0-d7/a0-a5,-(sp)
+    bsr route_validate
+    tst.w d0
+    beq.s .done
+    bsr route_redraw ; remove old pixels, keeping the local view centre
+.done:
+    movem.l (sp)+,d0-d7/a0-a5
+    rts
+
+    q_subr route_redraw
+    cmp.w #disp_galactic,disp_type(a6)
+    beq galactic_chart
+    cmp.w #disp_local,disp_type(a6)
+    bne.s .done
+    move.w #1,route_refresh(a6)
+    bsr local_chart_repaint
+    clr.w route_refresh(a6)
+.done:
+    rts
+
+; D7 = 0 for galactic, 1 for local projection. Draw after stars, labels and
+; range so all existing map information remains legible. Coordinates stay
+; logical; L_CIRCLE_PLOT clips and protects every physical pixel on Amiga.
+    q_subr route_draw
+    movem.l d0-d7/a0-a5,-(sp)
+    move.l cent_x(a6),-(sp)
+    move.l colour_ptr(a6),-(sp)
+    bsr route_validate
+    move.w route_count(a6),d6
+    subq.w #1,d6
+    ble.s .done
+    clr.l cent_x(a6)
+    moveq #yellow,d0
+    jsr set_colour
+    lea route_queue(a6),a4
+.segment:
+    move.w (a4)+,d0
+    bsr route_project
+    movem.w d0/d1,-(sp)
+    move.w (a4),d0
+    bsr route_project
+    move.w d0,d2
+    move.w d1,d3
+    movem.w (sp)+,d0/d1
+    movem.l d6/d7/a4,-(sp)
+    bsr route_line
+    movem.l (sp)+,d6/d7/a4
+    subq.w #1,d6
+    bne.s .segment
+.done:
+    move.l (sp)+,colour_ptr(a6)
+    move.l (sp)+,cent_x(a6)
+    movem.l (sp)+,d0-d7/a0-a5
+    rts
+
+    q_subr route_project
+    lsl.w #2,d0
+    lea route_coords(a6),a0
+    move.w 2(a0,d0.w),d1
+    move.w (a0,d0.w),d0
+    tst.w d7
+    bne l_conv_gal_scr
+    bra conv_gal_scr
+
+; Bounded Bresenham walk. Even offscreen local coordinates fit signed words;
+; a hop is at most a hull's range long. Reject whole offscreen segments first.
+    q_subr route_line
+    cmp.w #text_left,d0
+    bge.s .right
+    cmp.w #text_left,d2
+    blt .done
+.right:
+    cmp.w #text_right,d0
+    ble.s .top
+    cmp.w #text_right,d2
+    bgt .done
+.top:
+    cmp.w #text_top,d1
+    bge.s .bottom
+    cmp.w #text_top,d3
+    blt .done
+.bottom:
+    cmp.w #text_bottom,d1
+    ble.s .start
+    cmp.w #text_bottom,d3
+    bgt .done
+.start:
+    moveq #1,d4
+    move.w d4,a2
+    move.w d4,a3
+    move.w d2,d4
+    sub.w d0,d4
+    bge.s .dx
+    neg.w d4
+    move.w #-1,a2
+.dx:
+    move.w d3,d5
+    sub.w d1,d5
+    ble.s .dy
+    neg.w d5
+    bra.s .error
+.dy:
+    move.w #-1,a3
+.error:
+    move.w d4,d6
+    add.w d5,d6
+.pixel:
+    movem.l d0-d3/a0-a1,-(sp)
+    bsr l_circle_plot
+    movem.l (sp)+,d0-d3/a0-a1
+    cmp.w d2,d0
+    bne.s .step
+    cmp.w d3,d1
+    beq.s .done
+.step:
+    move.w d6,d7
+    add.w d7,d7
+    cmp.w d5,d7
+    blt.s .y
+    add.w d5,d6
+    add.w a2,d0
+.y:
+    cmp.w d4,d7
+    bgt.s .pixel
+    add.w d4,d6
+    add.w a3,d1
+    bra.s .pixel
+.done:
+    rts
 
 	q_subr beep
 
@@ -2091,3 +2365,4 @@ text5: dc.b 'Planet name ? ',0
 text6: dc.b 'Unable to find planet ',0
 text7: dc.b ' in this galaxy',0
 text8: dc.b 'Current system: ',0
+courier_docked_text: dc.b 'Docked!',0

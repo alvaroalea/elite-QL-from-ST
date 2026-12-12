@@ -26,9 +26,6 @@ commander_max: equ 0 ; build option: default commander starts with 1,000,000 Cr 
 	ifnd laser_singlebeam
 laser_singlebeam: equ 0 ; build option: 0 = dualbeam (default), 1 = singlebeam
 	endc
-	ifnd aifiresound
-aifiresound: equ 0 ; build option: AI laser firing sound, disabled by default
-	endc
 	ifnd scannerlogo
 scannerlogo: equ 1 ; build option: show ELITE below the scanner (default)
 	endc
@@ -68,6 +65,7 @@ orbit_vsize: equ 16
 radar_vsize: equ 16
 combat_vsize: equ 16
 special_vsize: equ 16
+planet_surface_vsize: equ 1600 ; surface workspace, portrait backup and private object
 cargo_vsize: equ 18
 equip_vsize: equ 16
 pdata_vsize: equ 16
@@ -166,6 +164,8 @@ drk_blue: equ 12
 black: equ 13
 pulse: equ 14
 white: equ 15
+shield_flash_panel: equ 6 ; solid light-blue entry in PANEL_COLOURS
+shield_flash_alien_panel: equ 58 ; solid orange entry for Thargoids/Thargons
 
 ; Misc. constants.
 
@@ -211,6 +211,17 @@ max_shield: equ 24 ; max front shield value
 max_fuel: equ 70 ; max fuel carried
 max_ltemp: equ 48 ; max laser temperature
 max_energy: equ 96 ; max energy
+; One C64 energy unit, scaled from 256 to our 96-point banks (16.16).
+laser_energy_cost: equ max_energy*256
+ai_laser_min_whole: equ (max_energy+19)/20
+; Largest fractional debt at the rounded-up 5% boundary.
+ai_laser_max_debt: equ ai_laser_min_whole*65536-(max_energy*65536+19)/20
+missile_damage: equ 60 ; all guided missiles, before hull resistance
+weapon_resistance_base: equ 154 ; lcm(11 Pulse, 7 Military, 2 missiles)
+pulse_damage: equ 5
+mining_damage: equ 7
+beam_damage: equ 9
+military_damage: equ 11
 min_frame: equ 5 ; min frame rate
 pause_time: equ 3 ; pause time to read messages
 flash_rate: equ 25 ; flash rate x 1/50th second
@@ -224,7 +235,7 @@ node_len: equ 16 ; bytes per node record
 node_mult: equ 4 ; log2(node_len)
 retro_life: equ 500 ; life of retro-rockets
 clock_x: equ 26 ; coords of time clock
-clock_y: equ 148
+clock_y: equ 140 ; leave a full-width registration row above the status menu
 
 ; Joystick movements.
 
@@ -247,6 +258,7 @@ icon_launch: rs.b 1
 icon_buy: rs.b 1
 icon_sell: rs.b 1
 icon_equip: rs.b 1
+icon_ships: rs.b 1
 icon_galactic: rs.b 1
 icon_local: rs.b 1
 icon_data: rs.b 1
@@ -362,10 +374,10 @@ sfx_spacejump: rs.b 1 ; space skip towards planet
 sfx_missile: rs.b 1 ; missile player
 sfx_hyperspace: rs.b 1 ; flying through hyperspace
 sfx_cargo: rs.b 1 ; captured some cargo
-sfx_bomb: rs.b 1 ; energy bomb
 sfx_doors: rs.b 1 ; opening doors
 sfx_teletype: rs.b 1 ; teletype print effect
 sfx_launch: rs.b 1 ; engine spool-up when leaving the hangar
+sfx_comm: rs.b 1 ; short communications receipt tone
 
 ; Logic bytes.
 
@@ -394,6 +406,20 @@ log_circle: rs.b 1 ; hyperspace circle logic
 log_docking: rs.b 12 ; docking sequence logics
 log_ai_missile: rs.b 1 ; DO_LOCKED, but fired by a ship rather than the player
 log_abandoned: rs.b 1 ; drift until outside scanner range after pilot escape
+log_departure_wait: rs.b 1 ; station trader waiting to jump
+log_departure_cloud: rs.b 1 ; stationary departure cloud
+log_loot: rs.b 1 ; pirate collecting a separate cargo objective
+log_trade_flee: rs.b 1 ; trader disengaged after cargo bought escape
+
+loot_pending: equ 1
+loot_wreck: equ 2
+loot_encounter: equ 3
+loot_departing: equ 4
+loot_jettisoned: equ 5 ; one offered barrel, then ordinary combat
+loot_capacity: equ 4
+trade_player_threat: equ -1 ; pending player hit or escape away from the player
+loot_search_range: equ 4096
+loot_approach_steps: equ 5120 ; five times the old budget for 20% speed
 
 ; Possible displays.
 
@@ -520,12 +546,57 @@ peel_z_count: rs.w 1 ; no. times to rotate in z direction
 peel_z: rs.w 1 ; angle to rotate each time
 pre_attack: rs.w 1 ; pre-attack health
 next_logic: rs.w 1 ; next logic to perform
-ai_laser: rs.w 1 ; flag  enemy fired a laser in this game frame
+ai_laser_loadout: rs.w 1 ; persistent per-ship base power: 0/5/9/11
+ai_laser: rs.w 1 ; frame visual: 0 none, 1 no damage, 2 accepted hit
+ai_laser_cooldown: rs.w 1 ; steps remaining until the next firing tick
+ai_laser_burst: rs.w 1 ; visible steps remaining, including the current one
+ai_laser_target: rs.l 1 ; target captured when this burst started
 registration_id: rs.l 1 ; packed letters, numeric byte, zero (0 = no ID)
 
 cargo_mass: rs.l 1 ; exact jettison payload in grams; 0 = normal random salvage
 patrol_record: rs.w 1 ; -1 = not a patrol, -2 = unchecked, otherwise last police record
 convoy_speed: rs.w 1 ; shared cruise speed until combat; 0 = ordinary speed control
+pirate_truce: rs.w 1 ; Scramble ID: neutral cruising speed 16..31; 0 = hostile
+
+ai_front: rs.w 1 ; front shield, 0..max_shield
+ai_aft: rs.w 1 ; aft shield, 0..max_shield (adjacent to front)
+ai_strength: rs.w 1 ; laser resistance, Cobra=154; zero for non-ships
+ai_missile_strength: rs.w 1 ; missile resistance, Cobra=154
+ai_energy_fraction: rs.w 1 ; fractional damage debt, in 1/65536 energy units
+ai_front_fraction: rs.w 1 ; fractional front-shield damage debt
+ai_aft_fraction: rs.w 1 ; fractional aft-shield damage debt
+ai_recharge: rs.w 1 ; inherent recharge grade
+ai_energy_unit: rs.w 1 ; 0 none, 1 extra, 2 naval; initially none
+ai_charge_count: rs.w 1 ; independent recharge countdown
+ai_roll: rs.w 1 ; roll limit; TURN_RATE is the pitch limit
+shield_flash: rs.w 1 ; shield-hit hull frames left; expires even off-screen
+
+; Cosmetic radio state; excluded from model headers and commander saves.
+radio_instance: rs.l 1 ; unique lifetime serial, never copied from a parent
+radio_target: rs.l 1 ; last announced/attempted target serial (0 player, -1 none)
+radio_flags: rs.w 1 ; bits 0 greeting attempted, 1 threat/hit protest attempted
+radio_owner: rs.l 1 ; missile launch-time shooter ID snapshot, 0 unknown
+radio_owner_player: rs.w 1 ; missile shooter was the player, even if anonymous
+radio_cooldown: rs.w 1 ; game frames before this ship may transmit again
+
+departure_deadline: rs.l 1 ; waiting deadline or cloud start, in active VBL ticks
+departure_radius: rs.w 1 ; 0 idle, -1 jump armed, positive cloud base radius
+
+; Transient NPC salvage; not part of model headers or commander saves.
+loot_origin: rs.l 1 ; destroyed ship lifetime ID, or barrel provenance
+loot_group: rs.l 1 ; unique encounter ID, retained through combat/departure
+loot_target: rs.l 1 ; collector's cargo pointer (separate from combat TARGET)
+loot_serial: rs.l 1 ; cargo lifetime ID
+loot_owner: rs.l 1 ; barrel reservation: collector pointer
+loot_owner_serial: rs.l 1 ; collector lifetime ID
+loot_mode: rs.w 1 ; pending/wreck/encounter/departing/jettisoned; zero ordinary AI
+loot_count: rs.w 1 ; collected ordinary barrels, limited to four per lifetime
+loot_steps: rs.w 1 ; bounded approach attempt
+trade_attempts: rs.w 1 ; decisions consumed this lifetime, capped by hull model
+trade_gate: rs.w 1 ; 0 armed, 1 survived hit queued, 2 spent until cargo buys escape
+trade_threat: rs.l 1 ; accepting pirate pointer, -1 player, 0 no escape reference
+trade_serial: rs.l 1 ; accepting pirate lifetime, validates TRADE_THREAT
+loot_end: equ __RS
 
 nodes: rs.l 1 ; ptr  node data
 surfaces: rs.l 1 ; ptr  surface data
@@ -578,6 +649,7 @@ typ_shuttle: equ 2
 typ_debris: equ 3
 typ_police: equ 4
 typ_bounty: equ 5
+bounty_record_min: equ 40 ; serious offender, as in C64/BBC hunter tactics
 typ_missile: equ 6
 typ_alien: equ 7
 
@@ -625,6 +697,10 @@ f_sequence: rs.b 1 ; docking sequence on/off
 f_no_stars: rs.b 1 ; saved Stars OFF flag; zero keeps old commanders/defaults ON
 f_no_rcs: rs.b 1 ; saved RCS FX OFF flag; zero defaults to ON
 
+; The first USER byte is full. This flag lives in the saved second byte.
+f_planets: equ 1 ; USER+1 bit 1: explicitly enable planets; old saves default OFF
+; USER+1 bit 0 was the experimental Planets OFF flag and is now ignored.
+
 ; Equipment record.
 
 	rsset 0
@@ -637,7 +713,7 @@ pulse_lasers: rs.w 1 ; position of pulse lasers
 beam_lasers: rs.w 1 ; position of beam lasers
 fuel_scoop: rs.w 1 ; fuel scoop fitted
 escape_capsule: rs.w 1 ; escape capsule fitted
-energy_bomb: rs.w 1 ; energy bomb fitted
+iff_unit: rs.w 1 ; I.F.F. fitted; saved equipment slot 8 remains unchanged
 energy_unit: rs.w 1 ; energy unit fitted
 docking_comp: rs.w 1 ; docking computer fitted
 hyperdrive: rs.w 1 ; galactic hyperdrive fitted
@@ -651,6 +727,8 @@ equip_len: equ __RS
 equip_range: equ (ecm_jammer-ecm_system)/2
 first_equip: equ ecm_system
 last_equip: equ retro_rockets
+
+	include "ships.def"
 
 ; Global variables. If the description of a variable is followed by !!, the
 ; order they are defined in is important and should not be changed (probably
@@ -750,7 +828,7 @@ launch_count: rs.w 1 ; no. vipers next to launch
 who_fired: rs.w 1 ; flag  who first first
 random_seed: rs.b 4 ; random number seed (general?)
 pirate_count: rs.w 1 ; no. pirates flying round
-trader_count: rs.w 1 ; no. traders flying round
+trader_count: rs.w 1 ; civilian traffic, including bounty hunters (spawn gate/torus)
 jump_count: rs.w 1 ; hyperspace jump counter
 next_mission: rs.w 1 ; next mission to perform
 mission: rs.w 1 ; current mission
@@ -852,6 +930,7 @@ init_vars: rs.w init_vsize
 radar_vars: rs.w radar_vsize
 combat_vars: rs.w combat_vsize
 special_vars: rs.w special_vsize
+planet_surface_vars: rs.w planet_surface_vsize
 vector_vars: rs.w vector_vsize
 except_vars: rs.w except_vsize
 cargo_vars: rs.w cargo_vsize
@@ -949,11 +1028,126 @@ screen1_ptr: rs.l 1 ; ptr  screen #1
 screen2_ptr: rs.l 1 ; ptr  screen #2
 flip_screen: rs.l 1 ; eor mask for flipping screens
 
-bomb_flash_ticks: rs.w 1 ; energy-bomb discharge lifetime, in sound VBL ticks
-bomb_flash_seed: rs.w 1 ; cosmetic RNG, independent of gameplay randomness
+
+; Optional SHP1 save tail and derived player hull values.
+player_ship_tag: rs.l 1
+player_ship: rs.w 1
+hull_speed: rs.w 1
+hull_fuel: rs.w 1
+hull_roll: rs.w 1
+hull_pitch: rs.w 1
+hull_strength: rs.w 1 ; legacy collision resistance; weapons use separate ratios
+hull_recharge: rs.w 1
+hull_class: rs.w 1
+hull_missiles: rs.w 1
+hull_mounts: rs.w 1
+hull_cargo: rs.w 1
+hull_expanded: rs.w 1
+hull_category: rs.w 1
+hull_model: rs.w 1
+hull_atlas: rs.w 1
+hull_auto_speed: rs.w 1
+hull_scoop_speed: rs.w 1
+hull_red_speed: rs.w 1
+hull_roll_span: rs.w 1
+hull_pitch_span: rs.w 1
+hull_laser_resistance: rs.w 1 ; Unbound Pulse ratio, Cobra=154
+hull_missile_resistance: rs.w 1 ; Unbound missile ratio, Cobra=154
+energy_fraction: rs.w 1 ; transient fractional damage; never saved
+front_fraction: rs.w 1
+aft_fraction: rs.w 1
+yard_count: rs.w 1
+yard_slot: rs.w 1
+yard_selected: rs.w 1
+yard_offers: rs.w ship_count
+equip_sell_mode: rs.w 1
 
 sky_vsize: equ 256
 sky_vars: rs.w sky_vsize ; distant-star matrix and pixel cache
+
+nav_star: rs.w 1 ; transient compass mode: 0=planet/station, 1=star; never saved
+
+; SCG1 save extension: reward in tenths plus the previous delivery coordinates.
+courier_tag: rs.l 1
+courier_reward: rs.w 1
+courier_x: rs.b 1
+courier_y: rs.b 1
+; Transient Special Cargo menu state, separate from the commodity hold.
+courier_mode: rs.w 1
+courier_count: rs.w 1
+courier_offers: rs.b 15*10
+courier_seed: rs.w 3
+courier_skip: rs.w 1
+courier_stride: rs.w 1
+courier_limit: rs.w 1
+courier_row: rs.w 1
+courier_paid: rs.w 1
+courier_next_action: rs.l 1 ; navigation requested during the delivery receipt
+courier_next_function: rs.w 1
+
+; SID1 save extension: visible (0) or scrambled ($00ff) player identity.
+scramble_tag: rs.l 1
+scrambled_id: rs.w 1
+
+; Transient comm queue; packed identity snapshots survive object slot reuse.
+ai_comm_cooldown_frames: equ 50 ; approximately three seconds at normal speed
+comm_capacity: equ 3
+comm_sender: equ 0
+comm_recipient: equ 4
+comm_message: equ 8
+comm_to_player: equ 10 ; explicit recipient snapshot, even for anonymous IDs
+comm_size: equ 12
+comm_jettison_count: equ 5
+comm_greeting_count: equ 10
+comm_departure_text: equ comm_jettison_count
+comm_departure_count: equ comm_greeting_count
+comm_arrival_text: equ comm_departure_text+comm_departure_count
+comm_arrival_count: equ comm_greeting_count
+comm_denied_text: equ comm_arrival_text+comm_arrival_count
+comm_denied_count: equ comm_jettison_count
+comm_unwelcome_text: equ comm_denied_text+comm_denied_count
+comm_unwelcome_count: equ comm_greeting_count
+comm_trader_text: equ comm_unwelcome_text+comm_unwelcome_count
+comm_cautious_text: equ comm_trader_text+10
+comm_pirate_text: equ comm_cautious_text+10
+comm_friend_text: equ comm_pirate_text+10
+comm_alien_text: equ comm_friend_text+10
+comm_police_text: equ comm_alien_text+10
+comm_protest_text: equ comm_police_text+10
+comm_departure_caution_text: equ comm_protest_text+10
+comm_contraband_text: equ comm_departure_caution_text+10
+comm_bounty_text: equ comm_contraband_text+10
+comm_cargo_text: equ comm_bounty_text+10
+comm_text_count: equ comm_cargo_text+10
+station_traffic_range: equ 2000 ; trader launch exclusion and arrival greeting
+comm_hidden: equ $3f3f0000
+comm_count: rs.w 1
+comm_seed: rs.w 1
+ai_comm_seed: rs.w 1 ; independent cosmetic RNG, including a valid zero state
+ai_comm_serial: rs.l 1 ; unique object lifetimes; never used by gameplay
+comm_arrival_sent: rs.w 1 ; S-zone visit: 0 no message, 1 clearance, 2 denial
+comm_clock: rs.l 1 ; elapsed flybacks spent in 3D, frozen on UI pages
+comm_deadline: rs.l 1 ; one shared deadline for removing the oldest entry
+comm_last_tick: rs.l 1 ; real flyback clock at the last update
+comm_queue: rs.b comm_capacity*comm_size
+comm_buffer: rs.b 96 ; 15-character prefix, at most 63 text characters, NUL
+
+ui_scr_base: rs.l 1 ; visible UI target while the main loop renders offscreen
+
+departure_clock: rs.l 1 ; pause-aware VBL clock for departing traders
+
+
+; Transient route planner, never saved with the commander.
+route_count: rs.w 1 ; nodes in ROUTE_QUEUE, destination first; zero means inactive
+route_source: rs.w 1
+route_target: rs.w 1
+route_fuel: rs.w 1
+route_seed: rs.w 3
+route_refresh: rs.w 1 ; repaint the local view without changing its centre/target
+route_limit: rs.l 1 ; inclusive squared-distance threshold
+route_coords: rs.w 256*2
+route_parent: rs.w 256 ; -1 unvisited, otherwise predecessor system
+route_queue: rs.w 256 ; BFS queue, then the reconstructed route
 
 var_size: equ __RS ; size of variables
 

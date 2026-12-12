@@ -7,7 +7,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tools.planet_colours import (build_table, description_tokens, dominant_colour,
-                                  family, rgb, texture_centre)
+                                  family, inhabitant_rgb, rgb, texture_centre)
 
 
 class PlanetColourTests(unittest.TestCase):
@@ -38,6 +38,13 @@ class PlanetColourTests(unittest.TestCase):
         self.assertEqual(self.records[7][3], (261, 132))
         self.assertEqual(self.table[7], 9)
 
+    def test_inhabitant_shades_use_the_full_amiga_component_range(self):
+        for word, expected in ((0x666, (13, 13, 13)), (0x444, (9, 9, 9)),
+                               (0x222, (4, 4, 4)), (0x470, (9, 15, 0)),
+                               (0x146, (2, 9, 13))):
+            with self.subTest(word=hex(word)):
+                self.assertEqual(inhabitant_rgb(word), expected)
+
     def test_transparency_and_black_cannot_win(self):
         self.assertEqual(self.vote({0: 5000, 13: 4000, 6: 1}), 6)
         self.assertEqual(self.vote({0: 5000, 13: 4000}), 1)
@@ -47,12 +54,12 @@ class PlanetColourTests(unittest.TestCase):
         self.assertEqual(self.vote({14: 100, 10: 99}, self.ui_palette), 6)
         self.assertEqual(self.vote({14: 99, 10: 100}, self.ui_palette), 10)
 
-    def test_yellow_maps_to_orange(self):
-        self.assertEqual(self.vote({5: 100}, self.ui_palette), 3)
+    def test_yellow_maps_to_steady_red(self):
+        self.assertEqual(self.vote({5: 100}, self.ui_palette), 6)
         # A different source index can also map to cockpit yellow.
         palette = self.ui_palette[:]
         palette[7] = self.palette[5]
-        self.assertEqual(self.vote({7: 100}, palette), 3)
+        self.assertEqual(self.vote({7: 100}, palette), 6)
 
     def test_dark_grey_and_black_mapping_fall_back_to_light_grey(self):
         self.assertEqual(self.vote({2: 100}), 1)

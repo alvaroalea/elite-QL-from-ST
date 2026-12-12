@@ -22,7 +22,7 @@
 
 persistance: equ 30 ; persistance of text
 rest_phase: equ 25 ; length of rest phase
-max_vert: equ 15 ; max # vertices per panel
+max_vert: equ 16 ; the clipped Letter I can grow from twelve vertices to sixteen
 
 * ---- LOCAL STORAGE ----
 
@@ -47,6 +47,12 @@ flare: rs.w 1 ; flare bits
 vertex_list1: rs.b node_len*max_vert ; vertex list #1
 vertex_list2: rs.b node_len*max_vert ; vertex list #2
 which_list: rs.l 1 ; ptr: which list to use next
+message_pulse: rs.w 1 ; current message uses the engine/tunnel pulse colour
+batch_ready: rs.w 1 ; span counts initialized; END clears the touched rows
+batch_active: rs.w 1 ; collect a continent instead of painting each triangle
+batch_min: rs.w 1 ; touched physical screen rows
+batch_max: rs.w 1
+batch_remaining: rs.w 1 ; intervals left in the current output row
 
 	q_end_vars graphics
 
@@ -228,25 +234,35 @@ q_graphics_m68_10:
 
 	q_subr disp_message,global
 
-	lea text_buffer(a6),a1 ; copy string into buffer
-	jsr str_copy
-	lea text_buffer(a6),a0 ; calculate length of string
-	moveq #-1,d0
-q_graphics_m68_11:
-	q_inc d0
-	tst.b (a0)+
-	bne q_graphics_m68_11
-q_graphics_m68_12:
-	sub #no_cols,d0 ; centre in window
+	clr.w message_pulse(a6) ; ordinary replacements retain the caller's ink
+	lea text_buffer(a6),a1 ; one plain-text row, bounded by the flight viewport
+	moveq #0,d0
+.copy:
+	move.b (a0)+,d1
+	beq.s .copied
+	cmp.b #32,d1 ; control bytes must not move the text cursor outside the view
+	bhs.s .printable
+	moveq #' ',d1
+.printable:
+	move.b d1,(a1)+
+	addq.w #1,d0
+	cmp.w #no_cols,d0
+	blo.s .copy
+.copied:
+	clr.b (a1)
+	sub #no_cols,d0 ; centre only the characters that will be drawn
 	neg d0
+	addq.w #1,d0
 	lsr #1,d0
-; Quelo: 	if <cs> then
-	bcc q_graphics_m68_13
-	q_inc d0
-q_graphics_m68_13:
 	move d0,text_offset(a6)
 	move #-persistance,text_frames(a6) ; set persistance counter
 
+	q_ret
+
+	q_subr disp_pulse_message,global
+
+	bsr disp_message
+	move.w #1,message_pulse(a6)
 	q_ret
 
 
@@ -304,6 +320,10 @@ q_graphics_m68_17:
 	move #rest_phase,(a0)
 	bra.s q_graphics_m68_20
 q_graphics_m68_19:
+	tst.w message_pulse(a6)
+	beq.s .message_ink_ready
+	moveq #pulse,d0
+.message_ink_ready:
 	move #trans,d1 ; set text colour
 	jsr text_colour
 	move text_offset(a6),d0 ; position cursor
@@ -373,61 +393,25 @@ q_graphics_m68_25:
 	btst #3,d4 ; outside top edge ?
 ; Quelo: 	if <ne> then.s						yes
 	beq.s q_graphics_m68_27
-	move d2,d4 ; (x2-x1)
-	sub d0,d4
-	move #y_max,d5 ; (y_max-y1)
-	sub d1,d5
-	muls d5,d4 ; multiply
-	move d3,d5 ; (y2-y1)
-	sub d1,d5
-	divs d5,d4 ; divide
-	add d4,d0 ; +x1
-	move #y_max,d1 ; y1 = y_max
+	bsr intersect_top ; use the overflow-safe polygon intersection
 	bra c_line ; check clipping again
 q_graphics_m68_27:
 	btst #2,d4 ; outside bottom edge ?
 ; Quelo: 	if <ne> then.s						yes
 	beq.s q_graphics_m68_29
-	move d2,d4 ; (x2-x1)
-	sub d0,d4
-	move #y_min,d5 ; (y_min-y1)
-	sub d1,d5
-	muls d5,d4 ; multiply
-	move d3,d5 ; (y2-y1)
-	sub d1,d5
-	divs d5,d4 ; divide
-	add d4,d0 ; +x1
-	move #y_min,d1 ; y1 = y_min
+	bsr intersect_bottom ; use the overflow-safe polygon intersection
 	bra c_line ; check clipping again
 q_graphics_m68_29:
 	btst #1,d4 ; outside right edge ?
 ; Quelo: 	if <ne> then.s						yes
 	beq.s q_graphics_m68_31
-	move d3,d4 ; (y2-y1)
-	sub d1,d4
-	move #x_max,d5 ; (x_max-x1)
-	sub d0,d5
-	muls d5,d4 ; multiply
-	move d2,d5 ; (x2-x1)
-	sub d0,d5
-	divs d5,d4 ; divide
-	add d4,d1 ; +y1
-	move #x_max,d0 ; x1 = x_max
+	bsr intersect_right ; use the overflow-safe polygon intersection
 	bra c_line ; check clipping again
 q_graphics_m68_31:
 	btst #0,d4 ; outside left edge ?
 ; Quelo: 	if <ne> then.s						yes
 	beq.s q_graphics_m68_33
-	move d3,d4 ; (y2-y1)
-	sub d1,d4
-	move #x_min,d5 ; (x_min-x1)
-	sub d0,d5
-	muls d5,d4 ; multiply
-	move d2,d5 ; (x2-x1)
-	sub d0,d5
-	divs d5,d4 ; divide
-	add d4,d1 ; +y1
-	move #x_min,d0 ; x1 = x_min
+	bsr intersect_left ; use the overflow-safe polygon intersection
 	bra c_line ; check clipping again
 q_graphics_m68_33:
 
@@ -1733,6 +1717,8 @@ q_graphics_m68_146:
 	cmp bottom_y(a6),d0
 	blt q_graphics_m68_139
 q_graphics_m68_140:
+    tst.w batch_active(a6)
+    bne polygon_batch_collect
 	move top_y(a6),d7 ; fetch start y coordinate
 	clr offset(a6) ; assume even line
 	btst #0,d7 ; corrent ?
@@ -1774,6 +1760,150 @@ q_graphics_m68_156:
 	q_ret return
 
 
+; A continent has at most twelve clipped triangles. Keep their exact inclusive
+; spans, including disjoint intervals in concave coastlines. All triangles use
+; the same colour; their union can therefore be painted once without changing
+; Bresenham rounding, directed horizon intersections or viewport clipping.
+polygon_span_bytes: equ 2+12*4
+
+; BEGIN/END bracket at most twelve polygons of one colour in the viewport.
+; BEGIN preserves A5; END preserves A5 and clears every touched row count.
+    q_subr begin_polygon_batch,global
+    tst.w batch_ready(a6)
+    bne.s .ready
+    move.w #1,batch_ready(a6)
+    lea polygon_spans,a0
+    move.w #y_size-1,d0
+.clear:
+    clr.w (a0)
+    lea polygon_span_bytes(a0),a0
+    dbra d0,.clear
+.ready:
+    move.w #y_top+y_size,batch_min(a6)
+    move.w #-1,batch_max(a6)
+    move.w #1,batch_active(a6)
+    rts
+
+; Called only after SOLID_POLYGON has generated the original left/right arms.
+polygon_batch_collect:
+    move.w top_y(a6),d0
+    cmp.w batch_min(a6),d0
+    bge.s .min_ready
+    move.w d0,batch_min(a6)
+.min_ready:
+    move.w bottom_y(a6),d7
+    cmp.w batch_max(a6),d7
+    ble.s .max_ready
+    move.w d7,batch_max(a6)
+.max_ready:
+    sub.w d0,d7
+    sub.w #y_top,d0
+    mulu.w #polygon_span_bytes,d0
+    lea polygon_spans,a0
+    adda.l d0,a0
+    lea left_arm,a3
+    lea right_arm,a4
+.row:
+    move.w (a3)+,d0
+    move.w (a4)+,d2
+    cmp.w d2,d0
+    bls.s .ordered
+    exg d0,d2
+.ordered:
+    move.w (a0),d3
+    lea 2(a0),a1
+    moveq #0,d4
+.scan:
+    cmp.w d3,d4
+    beq.s .append
+    move.w 2(a1),d1
+    addq.w #1,d1
+    cmp.w d1,d0
+    bgt.s .skip
+    move.w d2,d1
+    addq.w #1,d1
+    cmp.w (a1),d1
+    blt.s .skip
+    cmp.w (a1),d0
+    ble.s .left_ready
+    move.w (a1),d0
+.left_ready:
+    cmp.w 2(a1),d2
+    bge.s .right_ready
+    move.w 2(a1),d2
+.right_ready:
+    ; Most rows have one connected interval: update it without list removal.
+    cmp.w #1,d3
+    beq.s .store
+    subq.w #1,d3
+    move.w d3,(a0)
+    move.w d3,d1
+    lsl.w #2,d1
+    move.l 2(a0,d1.w),(a1)
+    lea 2(a0),a1
+    moveq #0,d4
+    bra.s .scan
+.skip:
+    addq.l #4,a1
+    addq.w #1,d4
+    bra.s .scan
+.append:
+    addq.w #1,d3
+    move.w d3,(a0)
+.store:
+    move.w d0,(a1)
+    move.w d2,2(a1)
+    lea polygon_span_bytes(a0),a0
+    dbra d7,.row
+    rts
+
+    q_subr end_polygon_batch,global
+    clr.w batch_active(a6)
+    move.w batch_min(a6),d7
+    cmp.w batch_max(a6),d7
+    bgt .done
+    move.l a5,-(sp)
+    move.w d7,d0
+    sub.w #y_top,d0
+    mulu.w #polygon_span_bytes,d0
+    lea polygon_spans,a3
+    adda.l d0,a3
+    move.w d7,d0
+    mulu.w #160,d0
+    add.l scr_base(a6),d0
+    move.l d0,a4
+.row:
+    lea polygon_span_bytes(a3),a5
+    move.w (a3)+,batch_remaining(a6)
+    beq.s .next_row
+    clr.w -2(a3) ; recycle touched rows for the next continent
+.span:
+    move.w (a3)+,d0
+    move.w (a3)+,d2
+    move.w d0,d1
+    lsr.w #1,d1
+    and.w #$7ff8,d1
+    ext.l d1
+    move.l a4,a0
+    adda.l d1,a0
+    move.l colour_ptr(a6),a1
+    btst #0,d7
+    beq.s .colour_ready
+    addq.l #8,a1
+.colour_ready:
+    bsr horiz_line
+    subq.w #1,batch_remaining(a6)
+    bne.s .span
+.next_row:
+    move.l a5,a3
+    adda.l #160,a4
+    addq.w #1,d7
+    cmp.w batch_max(a6),d7
+    ble.s .row
+    move.l (sp)+,a5
+.done:
+    rts
+
 * ********************************************************
 * **													**
 * ** C_SOLID_POLYGON - DRAW SOLID POLYGON WITH CLIPPING **
@@ -1788,6 +1918,7 @@ q_graphics_m68_156:
 
 * Regs: ?
 * Subr: ?
+
 
 	q_subr c_solid_polygon,global
 
@@ -1814,6 +1945,8 @@ q_graphics_m68_161:
 q_graphics_m68_162:
 	move d0,which_list(a6)
 	movem.l (sp)+,d7/a0 ; restore counter/data pointer
+	tst.b clip_panel(a6) ; bit 7 means the output workspace filled up
+	q_ret mi ; discard the incomplete polygon, never overwrite another list
 	tst.l d5 ; polygon totally clipped ?
 	q_ret mi ; yes, return
 	bra.s q_graphics_m68_160
@@ -1960,6 +2093,14 @@ q_graphics_m68_171:
 
 	q_subr add_vertex
 
+	move.l a0,d6 ; keep every clipping pass inside its output list
+	sub.l a6,d6
+	sub.w which_list(a6),d6
+	cmp.w #node_len*max_vert,d6
+	blo.s .room
+	bset #7,clip_panel(a6)
+	rts
+.room:
 	move.b d2,nflags(a0) ; store vertex flags
 	movem d0/d1,scr_x(a0) ; store intersection point
 	tst.l d5 ; first vertex ?
@@ -2003,18 +2144,52 @@ q_graphics_m68_177:
 * Regs: ?
 * Subr: ?
 
+; Interpolate the other coordinate at a clipping boundary. Projected endpoints
+; are signed words, but their difference can be 65535: signed-word SUB/DIVS
+; could wrap, leaving a polygon outside the viewport and overrunning its arms.
+; D0/D2 are the other endpoints, D1/D3 the clipped axis, D7 its boundary.
+; Both axis distances are magnitudes; their ratio is in 0..1 for a crossing.
+; Unsigned 16x16 multiplication fits 32 bits and DIVU's quotient fits a word.
+; D1-D3 are preserved; D0 returns the interpolated word, D6-D7 are scratch.
+	q_subr clip_interpolate
+
+	movem.l d1-d3,-(sp)
+	ext.l d0
+	ext.l d1
+	ext.l d2
+	ext.l d3
+	ext.l d7
+	sub.l d0,d2
+	sub.l d1,d3
+	beq.s .done ; a parallel edge has no crossing to interpolate
+	bpl.s .axis_positive
+	neg.l d3
+.axis_positive:
+	sub.l d1,d7
+	bpl.s .distance_positive
+	neg.l d7
+.distance_positive:
+	move.l d2,d6
+	bpl.s .delta_positive
+	neg.l d6
+.delta_positive:
+	mulu.w d7,d6
+	divu.w d3,d6
+	tst.l d2
+	bpl.s .add
+	neg.w d6
+.add:
+	add.w d6,d0
+.done:
+	movem.l (sp)+,d1-d3
+	rts
+
+
 	q_subr intersect_top
 
-	move d2,d6 ; (x2-x1)
-	sub d0,d6
-	move #y_max,d7 ; (y_max-y1)
-	sub d1,d7
-	muls d7,d6 ; multiply
-	move d3,d7 ; (y2-y1)
-	sub d1,d7
-	divs d7,d6 ; divide
-	add d6,d0 ; +x1
-	move #y_max,d1 ; y1 =
+	move #y_max,d7
+	bsr clip_interpolate
+	move #y_max,d1
 
 	q_ret return
 
@@ -2036,16 +2211,9 @@ q_graphics_m68_177:
 
 	q_subr intersect_bottom
 
-	move d2,d6 ; (x2-x1)
-	sub d0,d6
-	move #y_min,d7 ; (y_min-y1)
-	sub d1,d7
-	muls d7,d6 ; multiply
-	move d3,d7 ; (y2-y1)
-	sub d1,d7
-	divs d7,d6 ; divide
-	add d6,d0 ; +x1
-	move #y_min,d1 ; y1 = y_min
+	move #y_min,d7
+	bsr clip_interpolate
+	move #y_min,d1
 
 	q_ret return
 
@@ -2067,16 +2235,13 @@ q_graphics_m68_177:
 
 	q_subr intersect_right
 
-	move d3,d6 ; (y2-y1)
-	sub d1,d6
-	move #x_max,d7 ; (x_max-x1)
-	sub d0,d7
-	muls d7,d6 ; multiply
-	move d2,d7 ; (x2-x1)
-	sub d0,d7
-	divs d7,d6 ; divide
-	add d6,d1 ; +y1
-	move #x_max,d0 ; x1 = x_max
+	exg d0,d1
+	exg d2,d3
+	move #x_max,d7
+	bsr clip_interpolate
+	exg d0,d1
+	exg d2,d3
+	move #x_max,d0
 
 	q_ret return
 
@@ -2098,16 +2263,13 @@ q_graphics_m68_177:
 
 	q_subr intersect_left
 
-	move d3,d6 ; (y2-y1)
-	sub d1,d6
-	move #x_min,d7 ; (x_min-x1)
-	sub d0,d7
-	muls d7,d6 ; multiply
-	move d2,d7 ; (x2-x1)
-	sub d0,d7
-	divs d7,d6 ; divide
-	add d6,d1 ; +y1
-	move #x_min,d0 ; x1 = x_min
+	exg d0,d1
+	exg d2,d3
+	move #x_min,d7
+	bsr clip_interpolate
+	exg d0,d1
+	exg d2,d3
+	move #x_min,d0
 
 	q_ret return
 
@@ -2282,3 +2444,6 @@ clip_list:
 	dc.w off_top
 	dc.l intersect_top
 
+
+    section planet_spans,bss
+polygon_spans: ds.b polygon_span_bytes*y_size

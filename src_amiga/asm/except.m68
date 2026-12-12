@@ -36,7 +36,7 @@ last_col: equ 11
 
 csr_state: rs.w 1 ; state (colour) of text cursor
 csr_clock: rs.w 1 ; cursor flash clock
-engine_port: rs.w 1 ; colour of engine port (cycle)
+engine_port: rs.w 1 ; ST red intensity for the engine cycle; converted on output
 engine_dir: rs.w 1 ; direction of colour (0 or !0)
 packet: rs.b 8 ; buffer for special packet data
 packet_idx: rs.w 1 ; index for next byte into above
@@ -67,8 +67,17 @@ clock_pending: rs.w 1 ; clock text still needs painting during this VBL
 	q_subr vblank,global
 
 	lea vars,a6 ; point to variables
+	move.l scr_base(a6),-(sp)
+	tst.l ui_scr_base(a6)
+	beq.s .screen_ready
+	move.l ui_scr_base(a6),scr_base(a6) ; cursor stays on the visible UI
+.screen_ready:
 	st flyback(a6) ; flyback has occured
 	q_inc frame_count(a6) ; increment frame counter
+	tst.w game_frozen(a6)
+	bne.s .departure_paused
+	addq.l #1,departure_clock(a6)
+.departure_paused:
 	cmp #2,condition(a6) ; condition red ?
 ; Quelo: 	if <eq> then.s
 	bne.s q_except_m68_1
@@ -89,7 +98,7 @@ q_except_m68_1:
 ; Quelo: 			if <eq> then.s
 	bne.s q_except_m68_9
 	move #50,count_jiffy(a6)
-	q_sfx locked
+	q_sfx countdown
 	q_dec count_down(a6)
 ; Quelo: 				if <eq> then.s
 	bne.s q_except_m68_11
@@ -104,6 +113,7 @@ q_except_m68_6:
 	bsr paint_clock ; upper cursor is already drawn; also handles disabled cursor
 	jsr sound ; execute sound
 	bsr colour_cycle ; cycle colours
+	move.l (sp)+,scr_base(a6)
 
 	q_ret
 
@@ -495,22 +505,27 @@ q_except_m68_83:
 	tst engine_dir(a6) ; increase/decrease red
 ; Quelo: 		if <pl> then.s
 	bmi.s q_except_m68_89
-	add #$200,d0
-	cmp #$e00,d0
+	add #$100,d0
+	cmp #$700,d0
 ; Quelo: 			if <eq> then.s
 	bne.s q_except_m68_91
 	not engine_dir(a6)
 q_except_m68_91:
 	bra.s q_except_m68_90
 q_except_m68_89:
-	sub #$200,d0
-	cmp #$400,d0
+	sub #$100,d0
+	cmp #$200,d0
 ; Quelo: 			if <eq> then.s
 	bne.s q_except_m68_93
 	not engine_dir(a6)
 q_except_m68_93:
 q_except_m68_90:
 	move d0,engine_port(a6)
+	move.w d0,d1 ; expand the ST component exactly as SET_PALETTE does
+	add.w d0,d0
+	lsr.w #2,d1
+	and.w #$0111,d1
+	or.w d1,d0
 	move d0,palette+pulse*2 ; set cycling colour
 q_except_m68_87:
 
@@ -542,10 +557,10 @@ q_except_m68_87:
 	not csr_state(a6) ; change colour
 ; Quelo: 		if <eq> then.s
 	bne.s q_except_m68_97
-	move #$e00,d0 ; red
+	move #$f00,d0 ; full native OCS red (ST $700)
 	bra.s q_except_m68_98
 q_except_m68_97:
-	move #$eee,d0 ; white
+	move #$fff,d0 ; full native OCS white (ST $777)
 q_except_m68_98:
 	move d0,palette+pulse*2 ; change palette
 q_except_m68_95:

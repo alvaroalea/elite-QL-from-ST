@@ -1,3 +1,10 @@
+	xref loot_retarget,loot_destroyed,loot_hit,loot_missile,loot_speed
+	xref ai_comm_missile_ai,ai_comm_missile_player,ai_comm_hit
+	xref laser_impact_sound
+	xref missile_detonate
+	xref comm_departure_ship,comm_station_hit
+	xref ship_weapon_damage,ship_damage_store,ship_laser_energy
+	xref ship_shield_damage,ship_ai_damage,ship_ai_recharge,ship_charge_tick
 	include "common.def"
 ; Ported from src_orig/asm/combat.m68; edit this copy.
 ;	@@@@	@@@   @@   @@ @@@@@@	 @@    @@@@@@
@@ -29,9 +36,6 @@
 
 ; ---- LOCAL CONSTANTS ----
 
-slow_charge: equ 24 ; Charge rates
-medium_charge: equ 15
-fast_charge: equ 9
 rand_range: equ $2000 ; range for orbit's
 rand_limit: equ $4000 ; minimum distance
 launch_range: equ $1800 ; player range before launch
@@ -51,11 +55,13 @@ role_thargoid: equ 3
 role_viper: equ 4
 role_bounty: equ 5
 role_convoy: equ 6 ; peaceful traders sharing a cruise speed until combat
+role_loot_pirate: equ 7 ; peaceful scavengers, still pirate faction
+role_loot_cargo: equ 8 ; ordinary scoopable barrels
 ; The player's own fire rolls RATING*4+MISSILE_PROB before a ship lets go of a
 ; missile or a group of thargons. His combat rating means nothing in a fight he
-; is not part of, so ship against ship uses the middle rating band, as
-; NPC_DAMAGE is the middle of the DAMAGE table. A thargon release is also
-; smaller there; see THARGONS.
+; is not part of, so NPC missile retaliation uses the middle rating band.
+; Laser loadouts are fixed independently when each ship is created. NPC-provoked Thargon releases
+; are also smaller; see THARGONS.
 npc_launch_prob: equ 4*4+missile_prob
 
 ; ---- LOCAL VARIABLES ----
@@ -63,7 +69,6 @@ npc_launch_prob: equ 4*4+missile_prob
 	q_vars combat
 
 exploded: rs.w 1 ; flag: object exploded
-bomb_active: rs.w 1 ; suppress individual explosions during an energy bomb
 found: rs.w 1 ; object found
 launch_rate: rs.w 1 ; rate of viper launch
 next_pos: rs.w 1 ; next position for pirate
@@ -232,6 +237,8 @@ q_combat_m68_11:
 
 	q_subr is_combat_ship,global
 
+	cmp.w #log_departure_cloud,logic(a4)
+	beq.s .no
 	move type(a4),d0
 	cmp #viper,d0 ; police
 	beq.s .yes
@@ -279,11 +286,13 @@ q_combat_m68_11:
 .done:
 	rts
 
-; Hostility masks indexed by SHIP_TYPE.
+; Hostility masks indexed by SHIP_TYPE. Bounty hunters retain the former
+; Fer-de-Lance trader relations with pirates/aliens; both can fight them back.
+; Police keep their original mask and remain neutral to bounty hunters.
 
 faction_mask:
 
-	dc.b $82,$95,$82,$00,$82,$00,$00,$17
+	dc.b $82,$B5,$82,$00,$82,$82,$00,$37
 	; trader pirate shuttle debris police bounty missile alien
 
 	even
@@ -361,10 +370,18 @@ faction_mask:
 	move.l #$7fffffff,d3 ; best distance so far
 	btst #angry,flags(a5) ; player already provoked this ship ?
 	bne.s .player
-	cmp #typ_pirate,ship_type(a5) ; pirates and aliens always hunt him
-	beq.s .player
-	cmp #typ_alien,ship_type(a5)
+	cmp #typ_pirate,ship_type(a5) ; a neutral pirate leaves the player alone
+	bne.s .alien
+	tst.w pirate_truce(a5)
 	bne.s .ships
+	bra.s .player
+.alien:
+	cmp #typ_alien,ship_type(a5)
+	beq.s .player
+	cmp #typ_bounty,ship_type(a5)
+	bne.s .ships
+	cmp.w #bounty_record_min,police_record(a6)
+	blo.s .ships ; no random roll and no Scramble ID exemption
 .player:
 	cmp.l #radar_range,obj_range(a5) ; he obeys the same scanner limit
 	bhi.s .ships
@@ -423,7 +440,11 @@ faction_mask:
 	q_subr combat_state,global
 
 	moveq #1,d0 ; passive, may be drawn in
+	cmp #log_loot,d1
+	beq.s .done
 	cmp #log_cruise,d1
+	beq.s .done
+	cmp #log_departure_wait,d1
 	beq.s .done
 	cmp #log_fly_planet,d1
 	beq.s .done
@@ -468,7 +489,15 @@ faction_mask:
 	beq.s .done
 	cmp #act_attack,attack_type(a5) ; and must be able to fight back
 	bne.s .done
+	jsr loot_retarget ; suppress only this collector, never other hunters
+	tst.w d0
+	bne .done
 	move logic(a5),d1 ; may this logic be disturbed ?
+	cmp.w #log_peel_off,d1
+	bne.s .departure_checked
+	cmp.w #log_departure_wait,next_logic(a5)
+	beq.s .done ; finish the station departure turn before choosing a jump
+.departure_checked:
 	bsr combat_state
 	tst d0
 	beq.s .done ; no
@@ -478,6 +507,10 @@ faction_mask:
 	move (sp)+,d1
 	tst d0 ; anything hostile in range ?
 	beq.s .nothing
+	cmp.w #typ_bounty,ship_type(a5)
+	bne.s .hunt_ready
+	clr.w departure_radius(a5) ; a hunter commits to the fight, cancelling its jump
+.hunt_ready:
 	cmp #1,d1 ; was it cruising ?
 ; Quelo: 	if <eq> then.s						yes
 	bne.s .done
@@ -578,10 +611,18 @@ q_combat_m68_69:
 	move.l a5,-(sp) ; the shooter; every reaction below works on A5
 	move d0,-(sp) ; HIT_REACTION corrupts the hit power
 	move.l target(a5),a5 ; A5 = ptr: the ship that was hit
+	movem.l a0/a4,-(sp)
+	move.l a5,a4
+	move.l 10(sp),a0 ; saved shooter below pointers and hit power
+	jsr loot_hit
+	movem.l (sp)+,a0/a4
 	bsr hit_reaction ; break off from the shot
 	move (sp)+,d0
-	sub d0,health(a5) ; reduce its health
-	bcs.s .destroyed
+	move.l a5,a4
+	move.l (sp),a0 ; shooter saved before HIT_REACTION
+	jsr ship_ai_damage
+	tst.w d0
+	bne.s .destroyed
 	move health(a5),d0 ; lost over half its energy this attack run ?
 	add d0,d0
 	cmp pre_attack(a5),d0
@@ -620,9 +661,10 @@ q_combat_m68_69:
 	q_subr explode_object,global
 
 	q_save_all save ; all registers
+	jsr loot_destroyed
 ; Mission objectives belong to a ship's destruction, not to the weapon that
-; managed it, so they are counted here: laser, missile, ramming and the energy
-; bomb all arrive through EXPLODE_OBJECT. Both are guarded on the objective
+; managed it, so laser, missile and ramming kills are counted here through
+; EXPLODE_OBJECT. Both are guarded on the objective
 ; actually being the active one, and on the wreck not already exploding, so
 ; nothing is counted twice.
 	cmp #log_exploding,logic(a4) ; already going up ?
@@ -664,10 +706,13 @@ q_combat_m68_69:
 	tst collided(a6) ; collided with object ?
 ; Quelo: 	if <eq> then.s						no
 	bne.s q_combat_m68_13
-	move ship_type(a4),d0 ; trader ?
+	move ship_type(a4),d0 ; lawful civilian, including the former trader FDL ?
+	cmp #typ_bounty,d0
+	beq.s .civilian_kill
 	cmp #typ_trader,d0
 ; Quelo: 		if <eq> then.s					yes
 	bne.s q_combat_m68_15
+.civilian_kill:
 	bsr inc_record ; increase police record
 	bra.s q_combat_m68_16
 q_combat_m68_15:
@@ -739,9 +784,7 @@ q_combat_m68_19:
 give_up:
 
 	tst npc_kill(a6) ; a kill he had no part in stays quiet: his laser,
-	bne.s .silent ; missile, ramming and energy bomb all leave this clear
-	tst bomb_active(a6) ; LAUNCH_BOMB plays one effect for the whole blast
-	bne.s .silent
+	bne.s .silent ; missile and ramming also leave this clear
 	q_sfx explosion ; sfx: explosion
 .silent:
 	clr collided(a6) ; clear collided flag
@@ -834,105 +877,30 @@ q_combat_m68_30:
 ; Exit:   None
 
 ; Regs:   ?
-; Subr:   CHARGE_ENERGY, CHARGE_SHIELDS
+; Subr:   SHIP_AI_RECHARGE, SHIP_CHARGE_TICK
 
 	q_subr recharge,global
-
-	lea recharge_count(a6),a0 ; ready for recharge ?
-	q_dec (a0)
-	q_ret ne ; no
-	move equip+energy_unit(a6),d0 ; do we have an energy unit ?
-; Quelo: 	if <eq> then.s						no
-	bne.s q_combat_m68_33
-	move #slow_charge,(a0) ; reload counter
-	bsr charge_energy ; charge energy banks
-	cmp #max_energy,energy(a6) ; at full capacity ?
-; Quelo: 		if <eq> then.s					yes
-	bne.s q_combat_m68_35
-	bsr charge_shields ; charge shields
-q_combat_m68_35:
-	bra.s q_combat_m68_34
-q_combat_m68_33:
-	q_dec d0 ; determine rate of charge
-; Quelo: 		if <eq> then.s
-	bne.s q_combat_m68_37
-	moveq #medium_charge,d0
-	bra.s q_combat_m68_38
-q_combat_m68_37:
-	moveq #fast_charge,d0
-q_combat_m68_38:
-	move d0,(a0) ; reload counter
-	bsr charge_energy ; change energy and shields then exit
-	bsr charge_shields
-q_combat_m68_34:
-
-	q_ret
-
-
-; *****************************************
-; **									 **
-; ** CHARGE_ENERGY - CHARGE ENERGY BANKS **
-; **									 **
-; *****************************************
-
-; Increases the charge in the energy banks by 1 unit unless already at
-; full charge. Also reduces temperature of lasers.
-
-; Entry:  None
-; Exit:   None
-
-; Regs:   ?
-; Subr:   None
-
-	q_subr charge_energy
-
-	tst laser_temp(a6) ; lasers cold ?
-; Quelo: 	if <ne> then.s						no
-	beq.s q_combat_m68_39
-	q_dec laser_temp(a6) ; reduce temperature
-	clr f_laser(a6)
-q_combat_m68_39:
-	cmp #max_energy,energy(a6) ; already at max ?
-; Quelo: 	if <ne> then.s						no
-	beq.s q_combat_m68_41
-	q_inc energy(a6) ; increase energy
-	clr f_energy(a6)
-q_combat_m68_41:
-
-	q_ret
-
-
-; *************************************************
-; **											 **
-; ** CHARGE_SHIELDS - CHARGE FRONT & AFT SHIELDS **
-; **											 **
-; *************************************************
-
-; Charges the front and aft shields by one unit unless already at full
-; charge.
-
-; Entry:  None
-; Exit:   None
-
-; Regs:   ?
-; Subr:   ?
-
-	q_subr charge_shields
-
-	cmp #max_shield,front_shield(a6) ; front already at max ?
-; Quelo: 	if <ne> then.s						no
-	beq.s q_combat_m68_43
-	q_inc front_shield(a6) ; increase shield and update display
-	clr f_front(a6)
-q_combat_m68_43:
-	cmp #max_shield,aft_shield(a6) ; aft already at max ?
-; Quelo: 	if <ne> then.s						no
-	beq.s q_combat_m68_45
-	q_inc aft_shield(a6) ; increase shield and update display
-	clr f_aft(a6)
-q_combat_m68_45:
-
-	q_ret
+	jsr ship_ai_recharge
+	tst.w energy(a6) ; a lethal hit cannot be undone by this frame's recharge
+	q_ret eq
+	subq.w #1,recharge_count(a6)
+	q_ret ne
+	move.w hull_recharge(a6),d0
+	add.w equip+energy_unit(a6),d0
+	lea energy(a6),a0
+	lea front_shield(a6),a1
+	lea energy_fraction(a6),a2
+	jsr ship_charge_tick
+	move.w d0,recharge_count(a6)
+	tst.w laser_temp(a6)
+	beq.s .cool
+	subq.w #1,laser_temp(a6)
+	clr.w f_laser(a6)
+.cool:
+	clr.w f_energy(a6)
+	clr.w f_front(a6)
+	clr.w f_aft(a6)
+	rts
 
 
 ; ******************************************
@@ -953,50 +921,61 @@ q_combat_m68_45:
 ; Subr: ?
 
 	q_subr reduce_shields,global
+	jsr ship_shield_damage ; retain collision classes and old hull scaling
+	and.l #$ffff,d0
+	swap d0
+	bra.s reduce_shields_fixed
 
-; Original listing option: 	list on
+	q_subr reduce_laser_shields,global
+	move.l d1,-(sp)
+	move.w hull_laser_resistance(a6),d1
+	jsr ship_weapon_damage
+	move.l (sp)+,d1
+	tst.l d0
+	q_ret eq
+	move.l d0,-(sp)
+	jsr laser_impact_sound ; each accepted laser hit has a fresh audible attack
+	move.l (sp)+,d0
+	bra reduce_shields_apply
 
-	tst shields_fx(a6) ; effect running ?
-; Quelo: 	if <eq> then.s						no
-	bne.s q_combat_m68_47
-	q_push d0
+	q_subr reduce_missile_shields,global
+	move.l d1,-(sp)
+	move.w hull_missile_resistance(a6),d1
+	jsr ship_weapon_damage
+	move.l (sp)+,d1
+
+	q_subr reduce_shields_fixed
+	tst.l d0
+	q_ret eq
+	tst shields_fx(a6)
+	bne.s .sound_ready
+	move.l d0,-(sp)
 	q_sfx shields
-	q_pop d0
-q_combat_m68_47:
-	lea front_shield(a6),a0 ; assume front shields
-	cmp #photon,type(a5) ; photon bolt ?
-; Quelo: 	if <eq> then.s						yes
-	bne.s q_combat_m68_49
-	tst mother_z(a5) ; test z coord of attacker
-	bra.s q_combat_m68_50
-q_combat_m68_49:
-	tst zpos(a5) ; test z coord of object
-q_combat_m68_50:
-; Quelo: 	if <mi> then.s						behind us
-	bpl.s q_combat_m68_51
-	lea aft_shield(a6),a0 ; use aft shields
-q_combat_m68_51:
-	tst (a0) ; anything left in shields
-; Quelo: 	if <ne> then						yes
-	beq q_combat_m68_53
-	sub d0,(a0) ; reduce shield
-; Quelo: 		if <cs> then.s					shields can't take all the power
-	bcc.s q_combat_m68_55
-	move (a0),d0 ; determine how much left after hit
-	neg d0
-	clr (a0) ; no shield power
-	bra.s q_combat_m68_56
-q_combat_m68_55:
-	clr d0 ; nothing left
-q_combat_m68_56:
-	q_push d0 ; update display
+	move.l (sp)+,d0
+.sound_ready:
+reduce_shields_apply:
+	lea front_shield(a6),a0
+	lea front_fraction(a6),a1
+	cmp #photon,type(a5)
+	bne.s .ordinary_attacker
+	tst mother_z(a5)
+	bra.s .side
+.ordinary_attacker:
+	tst zpos(a5)
+.side:
+	bpl.s .shield
+	lea aft_shield(a6),a0
+	lea aft_fraction(a6),a1
+.shield:
+	jsr ship_damage_store
 	clr f_front(a6)
 	clr f_aft(a6)
-	q_pop d0
-q_combat_m68_53:
-	tst d0 ; any hit power left
-	q_ret eq ; no, return
-	bsr reduce_energy ; reduce energy
+	tst.l d0
+	q_ret eq
+	lea energy(a6),a0
+	lea energy_fraction(a6),a1
+	jsr ship_damage_store
+	clr f_energy(a6)
 	cmp #max_energy/2,energy(a6) ; nearly out of energy ?
 	q_ret hs ; no, return
 	jsr random ; randomly destroy equipment/cargo
@@ -1013,9 +992,7 @@ q_combat_m68_53:
 ; Quelo: 			if <ne> then.s				yes
 	beq.s q_combat_m68_59
 	lea hold(a6),a0 ; empty the hold (except special)
-	q_loop 2,max_products-2
-	clr.l (a0)+
-	q_next 2
+	q_clear_longs a0,(max_products-2)*4,d7,d6
 	lea text12(pc),a0
 	jmp disp_message
 q_combat_m68_59:
@@ -1076,6 +1053,10 @@ q_combat_m68_65:
 	bcc.s q_combat_m68_67
 	clr energy(a6)
 q_combat_m68_67:
+	tst.w energy(a6)
+	bne.s .fraction_alive
+	clr.w energy_fraction(a6)
+.fraction_alive:
 	clr f_energy(a6) ; flag change
 
 	q_ret return
@@ -1103,6 +1084,8 @@ q_combat_m68_67:
 	q_subr laser_in_sights
 
 	moveq #0,d0
+	cmp.w #log_departure_cloud,logic(a5)
+	beq.s .done
 	tst in_sights(a6) ; also excludes hidden, invincible and off-view objects
 	beq.s .done
 	cmp #log_exploding,logic(a5)
@@ -1143,6 +1126,11 @@ q_combat_m68_67:
 	q_ret eq ; no, return
 	tst obj_hit(a6) ; object already hit ?
 	q_ret ne ; yes, return
+	movem.l a0/a4,-(sp)
+	move.l a5,a4
+	suba.l a0,a0
+	jsr loot_hit
+	movem.l (sp)+,a0/a4
 ; ANGRY is what PICK_TARGET reads to decide whether the player is a candidate
 ; for this ship, and DO_ATTACK was the only thing setting it -- which a ship
 ; reaches only once it already hunts him. A ship he shot therefore broke off,
@@ -1153,6 +1141,7 @@ q_combat_m68_67:
 ; a canister or a Thargon left dormant by its mother's death.
 	cmp #act_attack,attack_type(a5) ; can it fight back ?
 	bne.s .no_quarrel
+	clr.w pirate_truce(a5) ; a player hit permanently revokes this truce
 	bset #angry,flags(a5) ; provoked by the player
 .no_quarrel:
 	bsr hit_reaction ; break off from the shot
@@ -1167,11 +1156,14 @@ q_combat_m68_67:
 	move #255,police_record(a6)
 q_combat_m68_81:
 	st no_entry(a6) ; don't allow entry to space station
+	jsr comm_station_hit ; one warning per S visit, deferred until within 2000
 	clr d0 ; no laser power at all
 q_combat_m68_79:
-	sub d0,health(a5) ; reduce object's health
-; Quelo: 	if <cs> then.s						dead
-	bcc.s q_combat_m68_83
+	move.l a5,a4
+	suba.l a0,a0 ; player's laser comes from the world origin
+	jsr ship_ai_damage
+	tst.w d0
+	beq.s q_combat_m68_83
 	move.l a5,a4 ; explode object
 	bsr explode_object
 	bsr target_lost ; check for lost target
@@ -1201,6 +1193,8 @@ q_combat_m68_84:
 	move ship_type(a5),d0 ; trader ?
 	cmp #typ_trader,d0
 	beq prep ; yes
+	cmp #typ_bounty,d0 ; lawful hunter retains the former trader protection
+	beq prep
 	cmp #typ_police,d0 ; police ?
 	beq prep ; yes
 	cmp #typ_alien,d0 ; alien ?
@@ -1387,6 +1381,7 @@ q_combat_m68_107:
 	bgt.s .track_the_ship
 	move #log_missile,logic(a4) ; fly towards player
 	jsr create_object ; create object
+	jsr ai_comm_missile_ai ; retain shooter identity after its slot disappears
 	q_dec no_missiles(a5) ; reduce missile count
 	q_sfx alert ; trigger single alert
 	lea text7(pc),a0 ; print message and exit
@@ -1395,6 +1390,8 @@ q_combat_m68_107:
 	move #log_ai_missile,logic(a4) ; DO_LOCKED, marked as not the player's
 	move.l target(a5),target(a4)
 	jsr create_object ; create object
+	jsr loot_missile
+	jsr ai_comm_missile_ai ; retain shooter identity after its slot disappears
 	q_dec no_missiles(a5) ; reduce missile count
 
 	q_ret ; no alert, no message: he is not the one being shot at
@@ -1463,9 +1460,12 @@ q_combat_m68_107:
 	jsr random ; random probability
 	cmp #escape_prob,d0
 	q_ret hs ; no
-	move ship_type(a5),d0 ; trader pirate or shuttle ?
+	move ship_type(a5),d0 ; civilian hunter retains its escape capsule
+	cmp #typ_bounty,d0
+	beq.s .can_escape
 	cmp #typ_shuttle,d0
 	q_ret hi ; no
+.can_escape:
 	cmp #act_nothing,attack_type(a5) ; dead ?
 	q_ret eq ; yes
 	jsr alloc_object ; allocate a record
@@ -1506,6 +1506,8 @@ q_combat_m68_107:
 	bne .done
 	tst laser_type(a6)
 	bmi .done
+	tst.w energy(a6) ; a destroyed ship cannot fire
+	beq .done
 	cmp #max_ltemp,laser_temp(a6)
 	bhs .done
 	cmp #2,laser_type(a6) ; beam/military: a visual request for this frame
@@ -1525,6 +1527,12 @@ q_combat_m68_107:
 	move.l d0,laser_flash_end(a6)
 	st laser_flash(a6)
 .heat:
+	movem.l a0-a1,-(sp)
+	lea energy(a6),a0
+	lea energy_fraction(a6),a1
+	jsr ship_laser_energy
+	movem.l (sp)+,a0-a1
+	clr.w f_energy(a6)
 	q_inc laser_temp(a6) ; exactly once per accepted shot, as before
 	clr f_laser(a6)
 	cmp #2,laser_type(a6) ; held weapons use the continuous VBL sound
@@ -1566,8 +1574,8 @@ q_combat_m68_107:
 ; **											**
 ; ************************************************
 
-; Checks if tan object (which has just been destroyed) was the target of a
-; missile. If so, the missile is removed from the 3D world.
+; Checks if an object leaving the world was a missile target. Its incoming
+; missiles lose guidance and detonate in place without causing further damage.
 
 ; Entry: A4 = ptr: object record
 ; Exit:  None
@@ -1581,11 +1589,12 @@ q_combat_m68_107:
 ; **												**
 ; ****************************************************
 
-; Removes every missile flying at an object that is about to leave the world.
+; Detonates every missile flying at an object that is about to leave the world.
 ; DO_LOCKED reads TARGET without checking it, so a missile left behind would
 ; steer at a freed record. Ships fire missiles at each other, so most of them
 ; are nothing to do with the player; the one case he is told about is reported
-; back to TARGET_LOST.
+; back to TARGET_LOST. A bounded work queue also invalidates missiles aimed at
+; the detonating missiles, without recursive calls or new object allocations.
 
 ; Entry: A4 = ptr: object record
 ; Exit:  D0 = 1 when one of them was the player's, 0 otherwise
@@ -1594,8 +1603,16 @@ q_combat_m68_107:
 
 	q_subr drop_missiles
 
-	q_push d7 ; save the loop counter
+	movem.l d7/a1-a5,-(sp)
+	lea -(max_objects+1)*4(sp),sp ; original target plus at most one entry per slot
+	move.l sp,a2 ; next invalidated target to process
+	move.l sp,a3 ; end of the work queue
+	move.l a4,(a3)+
 	moveq #0,d1 ; none of his so far
+.target:
+	cmpa.l a3,a2
+	beq .done
+	move.l (a2)+,a4
 	lea objects(a6),a0 ; scan every object record
 	q_loop 1,max_objects
 	btst #in_use,flags(a0)
@@ -1607,15 +1624,29 @@ q_combat_m68_107:
 	move.l target(a0),d0 ; flying at this record ?
 	cmp.l a4,d0
 	bne.s .next
-	bset #remove,flags(a0) ; yes, it has nothing left to chase
 	cmp #log_locked,logic(a0) ; one of the player's ?
-	bne.s .next
+	bne.s .lock
 	moveq #1,d1
+.lock:
+	cmp #2,missile_state(a6) ; player locked onto this missile itself ?
+	blo.s .detonate
+	move.l target_ptr(a6),d0
+	cmp.l a0,d0
+	bne.s .detonate
+	bsr unarm_missile
+	moveq #1,d1 ; report the lost lock once, through the outer TARGET_LOST
+.detonate:
+	move.l a0,(a3)+
+	move.l a0,a5
+	jsr missile_detonate ; clears TARGET, so this slot can enter the queue only once
 .next:
 	lea obj_len(a0),a0 ; next object
 	q_next 1
+	bra .target
+.done:
 	move d1,d0
-	q_pop d7 ; restore the loop counter
+	lea (max_objects+1)*4(sp),sp
+	movem.l (sp)+,d7/a1-a5
 	rts
 
 
@@ -1795,19 +1826,77 @@ q_combat_m68_129:
 	move.b #%00100001,flags(a4) ; no bounty, in use
 	lea missile_data(pc),a0 ; set coords and vectors
 	lea xpos(a4),a1
-	q_loop 1,(3*2+3*3)
-	move (a0)+,(a1)+
-	q_next 1
+	q_copy_longs a0,a1,(3*2+3*3)*2,d7
 	move #missile,type(a4) ; it's a missile
 	move #log_locked,logic(a4) ; locked onto target
 	move.l target_ptr(a6),target(a4) ; set pointer to target object
 	st velocity(a4) ; launch at full speed
 	jsr create_object ; create object
+	jsr ai_comm_missile_player
+	jsr loot_missile
+	bsr missile_provoke ; only a successfully launched player missile is a threat
 	q_sfx missile ; launch sound effect
 	q_dec equip+missiles(a6) ; missile used
 	clr f_missiles(a6)
 
 	q_ret return
+
+
+; A4 is the newly launched player missile. Mark only a live combat-capable
+; target; stations, mission-only hulls, dormant Thargons and fleeing Python
+; traders retain their own rules. Launch/docking scripts must finish untouched.
+; No damage, legal penalty or new gameplay RNG draws. Traders use their one
+; protest opportunity at launch, including Python; a later hit cannot repeat it.
+; DO_LOCKED still decides when the target may use ECM, regardless of hostility.
+; Preserve all registers, including the caller's missile and current object.
+	q_subr missile_provoke
+	movem.l d0-d1/a0/a4,-(sp)
+	move.l a4,a0 ; radio recipient comes from the missile shooter snapshot
+	move.l target(a4),d0
+	ble .done
+	move.l d0,a4
+	btst #in_use,flags(a4)
+	beq.s .done
+	btst #remove,flags(a4)
+	bne.s .done
+	btst #invincible,flags(a4)
+	bne.s .done
+	bsr is_combat_ship
+	beq.s .done
+	cmp.w #act_nothing,attack_type(a4)
+	beq.s .done
+	move.w logic(a4),d1
+	bsr combat_state
+	tst.w d0
+	beq.s .done
+	jsr ai_comm_hit ; first threat or survived hit, with the existing 50% chance
+	cmp.w #act_attack,attack_type(a4)
+	bne.s .done ; fleeing traders keep their movement and defensive weapons
+	clr.w pirate_truce(a4)
+	bset #angry,flags(a4)
+	cmp.w #1,d0
+	bne.s .fighting
+; A cruising ship must leave cruise immediately, otherwise DO_CRUISING clears
+; ANGRY before this slot's next RETARGET turn. Normal faction ranking resumes.
+	clr.l target(a4)
+	move.w #log_attack,logic(a4)
+	clr.w on_course(a4)
+	move.w health(a4),pre_attack(a4)
+	bra.s .done
+.fighting:
+; Keep an existing fight, burst or evasive manoeuvre. A peaceful peel-off must
+; not return to cruise and erase the new provocation when its turn finishes.
+	cmp.w #log_peel_off,d1
+	bne.s .done
+	cmp.w #log_cruise,next_logic(a4)
+	beq.s .retaliate
+	cmp.w #log_fly_planet,next_logic(a4)
+	bne.s .done
+.retaliate:
+	move.w #log_attack,next_logic(a4)
+.done:
+	movem.l (sp)+,d0-d1/a0/a4
+	rts
 
 
 ; **********************************************
@@ -1869,6 +1958,7 @@ q_combat_m68_129:
 	move #1,on_course(a4) ; object on course
 	move.b #1,flags(a4) ; record in use
 	jsr create_object ; create the object
+	jsr comm_departure_ship ; station greets the newly registered departing ship
 q_combat_m68_131:
 
 	q_ret
@@ -2055,7 +2145,7 @@ q_combat_m68_136:
 	jsr random_position ; create at random position
 	bra.s q_combat_m68_138
 q_combat_m68_137:
-	cmp.l #2000,station_range(a6) ; too close ?
+	cmp.l #station_traffic_range,station_range(a6) ; too close ?
 ; Quelo: 		if <hi> then.s					no
 	bls.s q_combat_m68_139
 	move #log_launch,logic(a4) ; launch
@@ -2173,8 +2263,6 @@ q_combat_m68_141:
 
 	jsr alloc_object ; allocate 1st object
 	q_ret cc ; none left
-	lea text2(pc),a0 ; print "Condition RED!"
-	jsr disp_message
 	move mission(a6),d0 ; decide on 1st object type
 ; Quelo: 	if d0 <eq> #$21 or d0 <eq> #$52 then.s
 	cmp #$21,d0
@@ -2333,6 +2421,14 @@ q_combat_m68_157:
 
 	q_subr encounter_type,global
 
+	cmp #role_loot_cargo,d0
+	bne.s .not_cargo
+	moveq #barrel,d0
+	rts
+.not_cargo:
+	cmp #role_loot_pirate,d0
+	beq.s .pirates
+
 	cmp #role_pirate,d0
 	beq.s .pirates
 	cmp #role_trader,d0
@@ -2396,6 +2492,7 @@ encounter_groups:
 	dc.b 2,0,role_pirate,2,role_bounty,1,0
 	dc.b 2,0,role_pirate,2,role_bounty,1,role_trader,1,0
 	dc.b 2,0,role_convoy,2,0
+	dc.b 1,0,role_loot_cargo,8,role_loot_pirate,2,0
 	dc.b 0 ; end of the table
 
 	even
@@ -2433,8 +2530,8 @@ encounter_groups:
 
 ; Picks one row by weight, ignoring every row the system's government forbids.
 ; Two passes: the first totals the weights allowed here, the second walks again
-; and stops where the roll runs out. The total is never zero, because six of
-; the eight rows carry no government condition.
+; and stops where the roll runs out. The total is never zero, because seven of
+; the nine rows carry no government condition.
 
 ; Entry: None
 ; Exit:  A0 = ptr: the chosen row's first role/count pair
@@ -2518,18 +2615,22 @@ encounter_groups:
 ; ****************************************************
 
 ; Moves a copied member one step along the first member's own axes, in the
-; manner of PIRATE_ATTACK's squadron. Four seats cover any group this design
-; can build.
+; manner of PIRATE_ATTACK's squadron. Salvage groups instead use compact
+; cargo cells with random jitter and separate pirate approach positions.
 
 ; Entry: A4 = ptr: a follower holding the first member's position and vectors
 ; Exit:  None
 
-; Regs: D0, D1, D6, A0, A1, A2 corrupt.
+; Regs: D0, D1, D2, D6, A0, A1, A2 corrupt.
 
 	q_subr encounter_offset
 
 	move encounter_seat(a6),d0
 	addq #1,encounter_seat(a6)
+	cmp.w #role_loot_cargo,encounter_role(a6)
+	beq.s .salvage
+	cmp.w #role_loot_pirate,encounter_role(a6)
+	beq.s .pirate
 	and #3,d0 ; four seats, wrapping
 	asl #2,d0
 	lea encounter_positions(pc),a0
@@ -2548,7 +2649,39 @@ encounter_groups:
 	rts
 
 
-; Where a follower sits relative to the first member.
+; Cargo stays within 224 units per axis of the first barrel. Separate cells
+; plus independent jitter give a compact irregular wreck cloud without overlap.
+.salvage:
+	mulu.w #6,d0
+	lea loot_positions(pc),a1
+	adda.w d0,a1
+	lea xpos(a4),a2
+	moveq #2,d6
+.coordinate:
+	move.w #129,d2
+	jsr rand
+	sub.w #64,d0
+	add.w (a1)+,d0
+	ext.l d0
+	add.l d0,(a2)+
+	dbra d6,.coordinate
+	rts
+.pirate:
+	move.l #900,d1
+	tst.w d0
+	bne.s .right
+	neg.l d1
+.right:
+	add.l d1,xpos(a4)
+	add.l #1400,zpos(a4)
+	jmp vector_pos ; do not inherit the first container's random heading
+
+loot_positions:
+	dc.w -160,-160,-160, 160,-160,-160
+	dc.w -160,160,-160, 160,160,-160
+	dc.w -160,-160,160, 160,-160,160, -160,160,160
+
+; Where a combat/convoy follower sits relative to the first member.
 
 encounter_positions:
 
@@ -2593,6 +2726,36 @@ encounter_positions:
 	move.l #no_target,target(a4) ; RETARGET gives it one of its own
 	st velocity(a4) ; CREATE_OBJECT raises it to VEL_MAX
 	jsr create_object
+	cmp.w #role_loot_cargo,encounter_role(a6)
+	bne.s .not_loot_cargo
+	move.w #log_twisting,logic(a4)
+	bset #no_bounty,flags(a4)
+	jsr random_direction ; each barrel drifts along its own unit vector
+	moveq #16,d2 ; ordinary commodity IDs, no mission equipment
+	jsr rand
+	move.w d0,cargo_type(a4)
+	moveq #2,d2
+	jsr rand
+	addq.w #1,d0 ; independent 1..2 speed, catchable by capped collectors
+	move.w d0,velocity(a4)
+	move.w d0,vel_max(a4)
+	move.l encounter_lead(a6),a0
+	move.l radio_instance(a0),loot_group(a4)
+	bra .created
+.not_loot_cargo:
+	cmp.w #role_loot_pirate,encounter_role(a6)
+	bne.s .not_looter
+	move.w #loot_encounter,loot_mode(a4)
+	move.w #log_loot,logic(a4)
+	move.l a5,-(sp)
+	move.l a4,a5
+	moveq #8,d0
+	jsr loot_speed ; the limit applies from the first spawned frame
+	move.l (sp)+,a5
+	move.l encounter_lead(a6),a0
+	move.l radio_instance(a0),loot_group(a4)
+	bra .created
+.not_looter:
 	cmp #viper,type(a4)
 	bne.s .convoy
 	move #-2,patrol_record(a4) ; inspect on its first eligible retarget turn
@@ -2640,6 +2803,8 @@ encounter_positions:
 	q_subr random_encounter,global
 
 	bsr encounter_template ; A0 = the chosen row's first pair
+	cmp.b #role_loot_cargo,(a0)
+	beq spawn_loot_encounter
 	move.l a0,encounter_row(a6)
 	clr.l encounter_lead(a6) ; no first member yet
 	clr encounter_seat(a6)
@@ -2680,6 +2845,69 @@ encounter_positions:
 
 ; Regs: ?
 ; Subr: ?
+
+; The salvage template requires at least four barrels and one pirate. Count
+; free slots first so scarcity cannot leave a cargo-only or pirate-only group.
+; Existing templates retain their original partial-spawn behaviour.
+	q_subr spawn_loot_encounter,global
+	lea objects(a6),a0
+	moveq #max_objects-1,d0
+	moveq #0,d3
+.free:
+	btst #in_use,flags(a0)
+	bne.s .next
+	addq.w #1,d3
+.next:
+	lea obj_len(a0),a0
+	dbra d0,.free
+	cmp.w #5,d3
+	blo .done
+	moveq #5,d2
+	jsr rand
+	addq.w #4,d0
+	move.w d0,d4 ; 4..8 barrels
+	moveq #2,d2
+	jsr rand
+	addq.w #1,d0
+	move.w d0,d5 ; pirates
+.fit:
+	move.w d4,d0
+	add.w d5,d0
+	cmp.w d3,d0
+	bls.s .ready
+	cmp.w #4,d4
+	beq.s .fewer_pirates
+	subq.w #1,d4
+	bra.s .fit
+.fewer_pirates:
+	subq.w #1,d5
+	bra.s .fit
+.ready:
+	move.w d5,-(sp)
+	move.w d4,-(sp)
+	clr.l encounter_lead(a6)
+	clr.w encounter_seat(a6)
+	move.w #role_loot_cargo,encounter_role(a6)
+.cargo:
+	bsr encounter_member
+	bcc.s .cargo_failed
+	subq.w #1,(sp)
+	bne.s .cargo
+	addq.l #2,sp
+	clr.w encounter_seat(a6) ; pirate seats are independent of the cargo count
+	move.w #role_loot_pirate,encounter_role(a6)
+.pirates:
+	bsr encounter_member
+	bcc.s .pirate_failed
+	subq.w #1,(sp)
+	bne.s .pirates
+.pirate_failed:
+	addq.l #2,sp
+	rts
+.cargo_failed:
+	addq.l #4,sp
+.done:
+	rts
 
 	q_subr check_police,global
 
@@ -2740,79 +2968,6 @@ encounter_positions:
 	q_ret
 
 
-; **************************************
-; **								  **
-; ** LAUNCH_BOMB - LAUNCH ENERGY BOMB **
-; **								  **
-; **************************************
-
-; Launches the energy bomb (if fitted) which instantly destroys all objects
-; (excepts suns, planets, space station and thargoids). It may only be used
-; once.
-
-; Entry: None
-; Exit:  None
-
-; Regs: ?
-; Subr: ?
-
-	q_subr launch_bomb,global
-
-	jsr check_inflight ; check if inflight
-	tst equip+energy_bomb(a6) ; do we have an energy bomb
-; Quelo: 	if <eq> then.s						no
-	bne.s q_combat_m68_161
-	lea text20(pc),a0 ; print error message
-	jsr disp_message
-	bra beep
-q_combat_m68_161:
-	lea objects(a6),a4 ; assume all objects
-	moveq #max_objects-1,d7
-	tst witch_space(a6) ; witch space ?
-; Quelo: 	if <eq> then.s						no
-	bne.s q_combat_m68_163
-	add.l #obj_len*3,a4 ; skip 1st three objects
-	subq #3,d7
-q_combat_m68_163:
-	clr exploded(a6) ; nothing exploded yet
-	st bomb_active(a6)
-	q_loop 1 ; loop for each object
-	btst #in_use,flags(a4) ; in use ?
-; Quelo: 		if <ne> then.s					yes
-	beq.s q_combat_m68_165
-	move type(a4),d0 ; thargoid ?
-	cmp #thargoid,d0
-	beq ignore_bomb ; yes
-	cmp #platlet,d0 ; platlet ?
-	beq ignore_bomb ; yes
-	cmp #constr,d0 ; constrictor ?
-	beq ignore_bomb ; yes
-	cmp #cougar,d0 ; cougar ?
-	beq ignore_bomb
-	q_push d7 ; destroy object
-	bset #no_bounty,flags(a4)
-	bsr explode_object
-	q_pop d7
-
-ignore_bomb:
-
-q_combat_m68_165:
-	lea obj_len(a4),a4 ; next object
-	q_next 1
-	clr bomb_active(a6)
-	tst exploded(a6) ; anything exploded ?
-; Quelo: 	if <ne> then.s						yes
-	beq.s q_combat_m68_167
-	clr equip+energy_bomb(a6) ; only use once
-	q_sfx bomb ; one energy-bomb effect, only after a successful blast
-	bra.s q_combat_m68_168
-q_combat_m68_167:
-	bsr beep ; beep (nothing to destroy)
-q_combat_m68_168:
-
-	q_ret return
-
-
 ; ---- LOCAL DATA ----
 
 ; Rating bands for score.
@@ -2850,7 +3005,6 @@ missile_data:
 ; Text strings.
 
 text1: dc.b 'Target lost',0
-text2: dc.b 'Condition RED!',0
 text5: dc.b 'Right on Commander',0
 text6: dc.b 'Missile Jammed!',0
 text7: dc.b 'Incoming missile',0
@@ -2862,4 +3016,3 @@ text16: dc.b 'Missile Already Targetted',0
 text17: dc.b 'No Missiles Left!',0
 text18: dc.b 'Missile Not Targetted',0
 text19: dc.b 'Missile Not Locked',0
-text20: dc.b 'Energy Bomb Not Installed',0

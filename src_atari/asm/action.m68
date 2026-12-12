@@ -1,3 +1,4 @@
+	xref courier_chart_key,route_chart_key
 	include "common.def"
 ; Ported from src_orig/asm/action.m68; edit this copy.
 *	 @@ 	@@@@   @@@@@@  @@@@@@	@@@   @@   @@
@@ -16,16 +17,17 @@
 	include "macros.m68"
 
 	xref increase_speed,decrease_speed,torus,roll_left,roll_right,climb,dive
+	xref centre_roll,centre_climb
 	xref fire,read_key,fx,launch,front_view,buy_cargo,rear_view,sell_cargo
 	xref left_view,equip_ship,right_view,joystick,print_string
 	xref clear_input,print_centre,wait_key,market_prices,disk,data,inventory
 	xref status,galactic_chart,home_cursor,disp_distance,local_chart,options
 	xref find_planet,target_missile,unarm_missile,fire_missile,computer,escape
-	xref start_hyperspace,engage_ecm,launch_bomb,id_object,cloaking_toggle
+	xref start_hyperspace,engage_ecm,id_object,cloaking_toggle
 	xref jammer_toggle,magnification,text_blatt,disp_message,hide_cursor
 	xref restore_cursor,cancel_angles,hacker,start_galactic,fire_retros
 	xref check_inflight,str_copy,str_cat,build_number,text_colour,str_len
-	xref poll_jettison
+	xref poll_jettison,nav_toggle
 
 * Mouse movement threshold limits.
 
@@ -48,15 +50,15 @@ key_f0: equ 137 ; F10 - Inventory
 key_fire: equ 'A' ; Fire laser
 key_target: equ 'T' ; Target missile
 key_missile: equ 'M' ; Fire missile
-key_unarm: equ 'U' ; Unarm missile
+key_unarm: equ 'U' ; Unarm missile and cancel identification
 key_ecm: equ 'E' ; Electronic counter measure
-key_energy: equ 9 ; Energy bomb (TAB)
 key_escape: equ 'Q' ; Escape capsule
 key_docking: equ 'C' ; Docking computer on/off
 
 key_hyper: equ 'H' ; Hyperspace jump
 key_inter: equ 'G' ; Intergalactic jump
 key_distance: equ 'D' ; Distance to planet
+key_route: equ 'K' ; Fewest-jump route on charts only
 key_home: equ 'B' ; Home cursor (HOME)
 key_galactic: equ '5' ; Galactic chart
 key_local: equ '6' ; Local cluster chart
@@ -73,7 +75,8 @@ key_find: equ 'F' ; Find planet
 key_disk: equ '-' ; Disk i/o
 key_options: equ '=' ; Game options
 key_pause: equ 'P' ; Pause game
-key_info: equ 'W' ; Game information
+key_cargo: equ 'W' ; Cargo destination on charts
+key_info: equ 'V' ; Game information in 3D
 key_retro: equ 'R' ; Retro-rockets
 
 key_torus: equ 'J' ; torus jump drive
@@ -81,6 +84,7 @@ key_id: equ 'I' ; Id of object
 key_cloaking: equ 'Y' ; Cloaking device on/off
 key_jammer: equ 'L' ; ECM jammer
 key_mag: equ 'Z' ; toggle radar magnification
+key_nav: equ 'N' ; toggle planet/station or star navigation
 
 key_hacker: equ '*' ; game state hacker
 
@@ -99,6 +103,18 @@ scrolling: rs.w 1 ; flag: message scrolling
 	q_end_vars action
 
 	q_module action
+
+; U cancels a pending identification even without an armed missile. Keep the
+; original error feedback when neither system is active. Automatic missile
+; resets still call UNARM_MISSILE directly and do not cancel identification.
+	q_subr cancel_targeting,global
+	tst.w id_trigger(a6)
+	beq unarm_missile
+	clr.w id_trigger(a6)
+	tst.w missile_state(a6)
+	bne unarm_missile
+	rts
+
 
 * *****************************************
 * **									 **
@@ -136,14 +152,29 @@ scrolling: rs.w 1 ; flag: message scrolling
 	clr from_mouse(a6) ; movement from keyboard
 	bsr get_joystick ; get joystick state
 	move.b d0,control(a6)
+	and.b #(1<<left)|(1<<right),d0
+	cmp.b #(1<<left)|(1<<right),d0
+	bne.s steer_roll_input
+	jsr centre_roll ; opposing directions cancel this axis in one operation
+	bra.s steer_pitch_input
+steer_roll_input:
 	btst #left,control(a6) ; roll left?
 	q_call ne,roll_left ; yes
 	btst #right,control(a6) ; roll right ?
 	q_call ne,roll_right ; yes
+steer_pitch_input:
+	move.b control(a6),d0
+	and.b #(1<<up)|(1<<down),d0
+	cmp.b #(1<<up)|(1<<down),d0
+	bne.s steer_climb_input
+	jsr centre_climb
+	bra.s steer_fire_input
+steer_climb_input:
 	btst #down,control(a6) ; climb ?
 	q_call ne,climb ; yes
 	btst #up,control(a6) ; dive ?
 	q_call ne,dive ; yes
+steer_fire_input:
 	btst #trigger,control(a6) ; fire ?
 	q_call ne,fire ; yes
 	bsr check_mouse ; check for mouse movement
@@ -469,6 +500,16 @@ q_action_m68_48:
 * Regs:   ?
 * Subr:   ?
 
+; V must not open the blocking scroll over a UI page.
+	q_subr game_info_key
+	tst.w cockpit_on(a6)
+	beq.s .unavailable
+	tst.w docked(a6)
+	beq.s game_info
+.unavailable:
+	q_sfx error
+	rts
+
 	q_subr game_info,global
 
 	jsr check_inflight ; check we're flying
@@ -723,24 +764,26 @@ key_list:
 	key f5,galactic_chart
 	key home,home_cursor ; Home cursor
 	key distance,disp_distance ; Display distance to planet
+	key route,route_chart_key ; K toggles the route on charts only
 	key local,local_chart ; Display local chart
 	key f6,local_chart
 	key find,find_planet ; Find planet on Galactic chart
 	key options,options ; Game options
 	key target,target_missile ; Target a missile
-	key unarm,unarm_missile ; Unarm a missile
+	key unarm,cancel_targeting ; Unarm missile and cancel identification
 	key missile,fire_missile ; Fire a missile
 	key hyper,start_hyperspace ; Hyperspace jump
 	key docking,computer ; Engage docking computer
 	key ecm,engage_ecm ; Engage ECM
-	key energy,launch_bomb ; Launch energy bomb
 	key inter,inter_galactic ; Inter-galactic jump
 	key escape,escape ; Launch escape capsule
-	key info,game_info ; Show game info
+	key cargo,courier_chart_key ; W: delivery target on charts
+	key info,game_info_key ; V: game info only in 3D
 	key id,id_object ; Id of object
 	key cloaking,cloaking_toggle ; Cloaking device on/off
 	key jammer,jammer_toggle ; ECM jammer on/off
 	key mag,magnification ; change radar magnification
+	key nav,nav_toggle ; change compass target in flight
 	key pause,pause ; pause game
 	key hacker,hacker ; saved game state hacker
 	key torus,torus ; engage jump drive
@@ -775,7 +818,7 @@ text2: dc.b c_ink,pulse,'** PAUSED **',0
 text3: dc.b $00,$00
 text4: dc.b 'Press ''H'' to confirm',0
 text5: dc.b 'Inter-Galaxy Jump Aborted',0
-text6: dc.b 'Atari ST Elite Version 1.71       '
+text6: dc.b 'Atari ST Elite Version 2.11       '
 	dc.b 'You have scored ',0
 text7: dc.b ' points and have been playing for ',0
 text8: dc.b ' days, ',0

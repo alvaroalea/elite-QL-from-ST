@@ -1,3 +1,6 @@
+	xref do_loot,loot_trade_tick
+	xref reduce_laser_shields,reduce_missile_shields
+	xref ship_missile_damage,hit_reaction,ai_laser_power,ship_laser_energy
 	include "common.def"
 ; Ported from src_orig/asm/logic.m68; edit this copy.
 * @@@@		@@@ 	@@@@   @@@@@@	@@@@
@@ -21,7 +24,7 @@
 	xref explode_object,find_object,release_cargo,fx,do_circle
 	xref random,auto_pilot,inst_echar,get_dist,reduce_shields
 	xref target_lost,local_x_rotate,rand,move_object,alloc_object,damage_target
-	xref is_combat_ship
+	xref is_combat_ship,obj_data
 	xref create_object,copy_object,monst,transform,random_direction
 	xref do_launch1a,do_launch1b,do_launch2a,do_launch2b,do_launch3a
 	xref do_launch3b,do_launch4a,do_launch4b,do_dock1a,do_dock1b,do_dock1c
@@ -30,17 +33,13 @@
 
 * ---- LOCAL CONSTANTS ----
 
+departure_jump_percent: equ 50 ; normal probability; use 100 only for testing
 launch_dist: equ 3600 ; distance of launch before turn
 land_dist: equ $10000*3/4 ; distance of ship before land
 missile_range: equ 300 ; missile hit range before detonate
-missile_damage: equ 48 ; damage to shields from missile
 dist_peel_off: equ 480 ; distance to peel off (max)
 max_rad: equ 255 ; maximum explosion radius
 fire_range: equ radar_range/2 ; 12288 world units: half the scanner range at x1
-npc_damage: equ 3 ; fixed AI to AI strength, below the DAMAGE table's own
-; range: a hit between two ships is 1..3 times the 2..3 multiplier, so it
-; averages 5 against the 7.5 an average-rated player takes. Their fights are
-; meant to last long enough to be worth flying into.
 run_limit: equ $1200 ; min. run away distance
 run_range: equ $1000 ; range of run away distances
 avoid_range: equ 32 ; range of avoid distances
@@ -71,6 +70,14 @@ bspeed: equ 7 ; barrel explosion speed
 
 	q_subr do_logic,global
 
+	cmp.w #1,trade_gate(a5) ; only a survived hit queues the trader offer
+	bne.s .trade_checked
+	jsr loot_trade_tick
+.trade_checked:
+	tst.w departure_radius(a5)
+	bpl.s .departure_checked
+	bsr departure_tick
+.departure_checked:
 	cmp #log_cruise,logic(a5)
 	beq.s .convoy_checked
 	clr convoy_speed(a5) ; combat/evasion ends formation; never rejoin afterwards
@@ -254,7 +261,7 @@ q_logic_m68_21:
 	move d2,peel_x(a5)
 	clr peel_z_count(a5) ; no z rotation
 	move #log_peel_off,logic(a5) ; set logic type
-	move #log_cruise,next_logic(a5) ; cruise after peel off
+	move #log_departure_wait,next_logic(a5) ; decide on hyperspace after the turn
 
 	q_ret
 
@@ -271,6 +278,11 @@ q_logic_m68_21:
 
 	bclr #angry,flags(a5) ; not angry any more
 	move #1,on_course(a5) ; speed up to maximum
+	tst.w pirate_truce(a5)
+	beq.s .convoy
+	move.w pirate_truce(a5),velocity(a5) ; Unbound neutral-pirate cruising speed
+	bra.s do_abandoned
+.convoy:
 	tst convoy_speed(a5)
 	beq.s .ordinary
 	move convoy_speed(a5),velocity(a5) ; same speed even with different trader models
@@ -361,6 +373,8 @@ q_logic_m68_33:
 	q_ret ne ; no
 	move next_logic(a5),d0 ; move to next logic sequence
 	move d0,logic(a5)
+	cmp #log_departure_wait,d0
+	beq start_departure
 	cmp #log_cruise,d0 ; cruising ?
 	q_ret eq ; yes, return
 	cmp #log_avoid,d0 ; avoid player ?
@@ -530,6 +544,140 @@ q_logic_m68_33:
 .distance_miss:
 	dc.w 1000,20,3000,40,5000,60,7000,100 ; 10%, 20%, 30%, 50%
 
+; Called once per active object at the start of every flight step, even
+; off-screen. Counters set on the firing step are first decremented next step.
+	q_subr ai_laser_tick,global
+	clr.w ai_laser(a5)
+	tst.w ai_laser_cooldown(a5)
+	ble.s .burst
+	subq.w #1,ai_laser_cooldown(a5)
+.burst:
+	cmp.w #log_attack,logic(a5)
+	bne.s .cancel
+	tst.w ai_laser_burst(a5)
+	ble.s .done
+	subq.w #1,ai_laser_burst(a5)
+	bne.s .done
+.cancel:
+	clr.w ai_laser_burst(a5)
+	clr.l ai_laser_target(a5)
+.done:
+	rts
+
+; D0.w = uniform burst length 6..18 inclusive; D1 clobbered.
+; Accept 247 bytes: exactly 19 outcomes for each of the 13 lengths.
+	q_subr ai_burst_length,global
+.retry:
+	jsr random
+	cmp.w #247,d0
+	bhs.s .retry
+	and.l #255,d0
+	divu.w #13,d0
+	swap d0
+	addq.w #6,d0
+	rts
+
+; A5 shooter, TARGET_RANGE already computed by DO_ATTACK. A held beam is
+; redrawn each step; AI_LASER=2 only on an accepted damaging hit this step.
+; Mood rolls start a pulse or a burst. They never interrupt a running burst.
+	q_subr ai_fire_laser,global
+	cmp.w #log_attack,logic(a5)
+	bne .cancel
+; Use actual energy, including fractional damage, for the 5% cutoff.
+; Check even during a visible burst so incoming damage stops it immediately.
+	cmp.w #ai_laser_min_whole,health(a5)
+	bhi.s .energy_ready
+	blo .cancel
+	cmp.w #ai_laser_max_debt,ai_energy_fraction(a5)
+	bhi .cancel
+.energy_ready:
+	bsr validate_target
+	tst.w d0
+	beq .cancel
+	tst.l target_range(a6)
+	ble .cancel
+	cmp.l #fire_range,target_range(a6)
+	bhi .cancel
+	tst.l target(a5)
+	bne.s .eligible
+	tst.w cloaking_on(a6)
+	bne .cancel
+	tst.w controls_locked(a6)
+	bne .cancel
+.eligible:
+	tst.w ai_laser_burst(a5)
+	beq.s .trigger
+	move.l target(a5),d0
+	cmp.l ai_laser_target(a5),d0
+	bne .cancel ; do not carry a burst over to a different target
+	bsr ai_laser_aim
+	tst.w d0
+	beq .cancel
+	move.w d0,ai_laser(a5)
+	tst.w ai_laser_cooldown(a5)
+	beq.s .shot
+	move.w #1,ai_laser(a5) ; visible only, no repeated damage between ticks
+	rts
+.trigger:
+	tst.w ai_laser_cooldown(a5)
+	bne .done
+	jsr random ; original firing chance, now applied at trigger time
+	cmp.w mood(a5),d0
+	bhi .done
+	bsr ai_laser_aim
+	tst.w d0
+	beq .done
+	move.w d0,ai_laser(a5)
+	cmp.w #beam_damage,ai_laser_loadout(a5)
+	beq.s .start_burst
+	cmp.w #military_damage,ai_laser_loadout(a5)
+	bne.s .shot
+.start_burst:
+	bsr ai_burst_length
+	move.w d0,ai_laser_burst(a5)
+	move.l target(a5),ai_laser_target(a5)
+.shot:
+	movem.l a0-a1,-(sp)
+	lea health(a5),a0
+	lea ai_energy_fraction(a5),a1
+	jsr ship_laser_energy ; hits and misses pay once; visual-only frames do not
+	movem.l (sp)+,a0-a1
+	move.w #10,ai_laser_cooldown(a5) ; Pulse
+	cmp.w #beam_damage,ai_laser_loadout(a5)
+	bne.s .military
+	move.w #6,ai_laser_cooldown(a5)
+.military:
+	cmp.w #military_damage,ai_laser_loadout(a5)
+	bne.s .accuracy
+	move.w #3,ai_laser_cooldown(a5)
+.accuracy:
+	cmp.w #2,ai_laser(a5)
+	bne.s .done ; geometric miss, still consumes a firing tick
+	bsr ai_laser_miss_threshold
+.accuracy_roll:
+	jsr random
+	cmp.w #200,d0
+	bhs.s .accuracy_roll
+	cmp.w d2,d0
+	bhs.s .on_target
+	move.w #1,ai_laser(a5) ; a miss never interrupts the visible burst
+	bra.s .done
+.on_target:
+	jsr ai_laser_power ; unchanged base damage, no random multiplier
+	tst.l target(a5)
+	bne.s .hit_ship
+	jsr reduce_laser_shields
+	bra.s .done
+.hit_ship:
+	bsr damage_target
+.done:
+	rts
+.cancel:
+	clr.w ai_laser(a5)
+	clr.w ai_laser_burst(a5)
+	clr.l ai_laser_target(a5)
+	rts
+
 	q_subr do_attack
 
 	bsr validate_target ; is there still something to fight ?
@@ -576,68 +724,7 @@ q_logic_m68_33:
 	move #log_cruise,logic(a5) ; bugger off
 q_logic_m68_37:
 q_logic_m68_35:
-	cmp.l #fire_range,target_range(a6) ; close enough to fire ?
-	bhi no_fire ; no
-	tst.l target(a5) ; shooting at the player ?
-	bne.s .may_fire ; no, and neither of his states hides another ship
-	tst cloaking_on(a6) ; cloaking device on ?
-	bne no_fire ; yes
-	tst controls_locked(a6)
-	bne no_fire
-.may_fire:
-	jsr random ; preserve the original chance of firing
-	cmp mood(a5),d0
-	bhi no_fire
-	bsr ai_laser_aim ; fresh aim: 0 = no shot, 1 = miss, 2 = hit
-	tst.w d0
-	beq no_fire
-	move d0,ai_laser(a5) ; 1 = miss, 2 = hit
-	cmp.w #2,d0
-	bne.s .laser_sound
-	bsr ai_laser_miss_threshold ; distance-dependent chance, D2 survives random
-.accuracy_roll:
-	jsr random
-	cmp.w #200,d0
-	bhs.s .accuracy_roll ; reject 200..255 for 200 equally weighted outcomes
-	cmp.w d2,d0
-	bhs.s .on_target
-	move #1,ai_laser(a5) ; drawn as a miss, no damage
-	bra.s .laser_sound
-.on_target:
-	tst.l target(a5) ; shooting at the player ?
-	bne.s .npc_power ; no, another ship
-	cmp #constr,type(a5)
-	bne.s .ordinary_power
-	moveq #6,d0 ; original Constrictor projectile strength
-	bra.s .damage
-.ordinary_power:
-	move rating(a6),d0
-	add d0,d0
-	lea damage(pc),a0
-	move (a0,d0),d2
-	bra.s .roll
-.npc_power:
-	moveq #npc_damage,d2 ; the player's rating means nothing here
-.roll:
-	jsr rand
-	q_inc d0 ; original per-projectile damage, unchanged
-.damage:
-	move.w d0,-(sp) ; retain the original projectile's base strength
-.damage_multiplier:
-	jsr random
-	and.w #1,d0 ; one random bit: equal chances for 2 or 3
-	addq.w #2,d0
-	mulu.w (sp)+,d0 ; combine the old projectile's repeated hits into one hit
-	tst.l target(a5) ; the player or another ship ?
-	bne.s .hit_ship
-	jsr reduce_shields ; A5 is the shooter: selects front/aft by its position
-	bra.s .laser_sound
-.hit_ship:
-	bsr damage_target
-.laser_sound:
-	ifne aifiresound
-	q_sfx laser ; only the AI firing sound; impacts are handled by reduce_shields
-	endc
+	bsr ai_fire_laser ; pulse trigger or the next step of a held burst
 
 no_fire:
 
@@ -728,8 +815,7 @@ q_logic_m68_43:
 	move.l target(a5),a4 ; get target's coords
 	movem.l xpos(a4),d0-d2
 	jsr auto_pilot ; execute auto-pilot
-	moveq #6,d0 ; more/less gas
-	bsr speed_control
+	move.w vel_max(a5),velocity(a5) ; missiles keep thrust while turning
 	jsr get_dist ; calculate distance to target
 	tst ecm_fitted(a4) ; ECM fitted to target ?
 	beq.s no_ecm ; no
@@ -770,6 +856,25 @@ no_ecm:
 	q_ret hi ; definately not!
 	cmp obj_rad(a4),d2
 	q_ret hi ; no
+	bset #remove,flags(a5) ; every impacting missile is consumed
+	jsr ship_missile_damage
+	tst.w d0
+	bne.s .missile_kill
+	btst #invincible,flags(a4)
+	bne missile_impact ; immune hulls still detonate the incoming missile
+	cmp.w #log_locked,logic(a5)
+	bne.s .missile_reaction
+	cmp.w #act_attack,attack_type(a4)
+	bne.s .missile_reaction
+	clr.w pirate_truce(a4) ; only the player missile revokes neutrality
+	bset #angry,flags(a4)
+.missile_reaction:
+	move.l a5,-(sp)
+	move.l a4,a5
+	jsr hit_reaction
+	move.l (sp)+,a5
+	bra missile_impact ; the target survived, but the missile still explodes
+.missile_kill:
 	cmp #log_locked,logic(a5) ; one of the player's own missiles ?
 	beq.s q_logic_m68_48
 	st npc_kill(a6) ; no, so no score, rating, bounty or record
@@ -781,6 +886,42 @@ q_logic_m68_48:
 	clr npc_kill(a6) ; EXPLODE_OBJECT already decided whether it was heard
 
 	q_ret
+
+
+; Keep the spent missile's own slot for a visible impact on a surviving hull.
+; Unlike a ship kill, this effect earns no score, emits no cargo/platlets and
+; makes no gameplay RNG calls. NPC-versus-NPC combat keeps its existing silence.
+; A5 missile; preserve A4, which may still be the surviving target.
+	q_subr missile_impact
+	bsr missile_detonate
+	move.l a4,-(sp)
+	move.l a5,a4
+	jsr target_lost ; invalidate only locks on the detonated missile
+	move.l (sp)+,a4
+	rts
+
+; Cosmetic detonation only: no damage, rewards, allocation or target callbacks.
+; A5 missile; only D0 is scratch. DROP_MISSILES handles dependent targets itself
+; so chains of missiles never recurse through TARGET_LOST on the game stack.
+	q_subr missile_detonate,global
+	cmp.w #log_ai_missile,logic(a5)
+	beq.s .silent
+	q_sfx explosion
+.silent:
+	move.w #15,force(a5)
+	move.w #rate,force_timer(a5)
+	move.w #exp_dur,exp_timer(a5)
+	clr.w exp_rad(a5)
+	clr.w velocity(a5)
+	clr.w shield_flash(a5)
+	move.w #log_exploding,logic(a5)
+	bset #point,flags(a5)
+	bset #invincible,flags(a5)
+	bset #no_radar,flags(a5)
+	bset #no_bounty,flags(a5)
+	move.l #no_target,target(a5)
+	bclr #remove,flags(a5) ; DO_EXPLOSION removes it when the animation finishes
+	rts
 
 
 * ***********************************************
@@ -800,18 +941,51 @@ q_logic_m68_48:
 	moveq #1,d1
 	moveq #2,d2
 	jsr auto_pilot
-	moveq #6,d0 ; more/less gas
-	bsr speed_control
+	move.w vel_max(a5),velocity(a5) ; same thrust for missiles aimed at player
 	cmp.l #missile_range,obj_range(a5) ; within range ?
 ; Quelo: 	if <lo> then.s						yes
 	bhs.s q_logic_m68_49
 	move.l a5,a4 ; explode the missile
 	jsr explode_object
 	moveq #missile_damage,d0 ; reduce shields
-	jsr reduce_shields
+	jsr reduce_missile_shields
 q_logic_m68_49:
 
 	q_ret return
+
+
+; Return 0..4 death canisters: ceil(total cargo grams / 1,000,000).
+; HOLD contains grams for every commodity, including mission cargo.
+; Equipment is excluded. Saturate before summing to avoid overflow.
+; Only D0 changes.
+	q_subr death_cargo_count
+
+	movem.l d1-d2/a0,-(sp)
+	moveq #0,d0
+	lea hold(a6),a0
+	moveq #max_products-1,d1
+.sum:
+	move.l (a0)+,d2
+	cmp.l #4000000,d2
+	bhs.s .maximum
+	add.l d2,d0
+	cmp.l #4000000,d0
+	bhs.s .maximum
+	dbra d1,.sum
+	move.l d0,d2
+	moveq #0,d0
+	tst.l d2
+	beq.s .done
+.round:
+	addq.w #1,d0
+	sub.l #1000000,d2
+	bgt.s .round
+	bra.s .done
+.maximum:
+	moveq #4,d0
+.done:
+	movem.l (sp)+,d1-d2/a0
+	rts
 
 
 * **********************************************
@@ -841,7 +1015,12 @@ q_logic_m68_49:
 	clr velocity(a5)
 	move #log_exploding,logic(a5)
 	bset #point,flags(a5) ; not normal 3D object
-	q_loop 1,2 ; release 2 canisters
+	bsr death_cargo_count
+	tst.w d0
+	beq.s .fragments
+	move.w d0,d7
+	subq.w #1,d7
+.canister:
 	jsr alloc_object ; allocate an object
 	q_push d7 ; copy main object
 	jsr copy_object
@@ -852,7 +1031,8 @@ q_logic_m68_49:
 	jsr create_object ; create the object
 	move #bspeed,velocity(a4) ; set speed of barrel
 	q_pop d7 ; next barrel
-	q_next 1
+	dbra d7,.canister
+.fragments:
 	q_loop 1,5 ; release 5 platlets
 	jsr alloc_object ; allocate an object
 	q_push d7 ; copy main object
@@ -957,7 +1137,13 @@ q_logic_m68_54:
 	jsr rand
 	add #45,d0
 	mulu #10,d0 ; calculate no. turns required to
-	move turn_rate(a5),d2 ; achieve this angle
+	move turn_rate(a5),d2 ; pitch limit for the x rotation
+	move.l a0,d1
+	sub.l a5,d1
+	cmp.w #peel_z_count,d1
+	bne.s .peel_rate
+	move.w ai_roll(a5),d2
+.peel_rate:
 	divu d2,d0
 	move d0,0(a0)
 	jsr random ; set peel angle (+/- turn_rate)
@@ -1039,12 +1225,228 @@ q_logic_m68_62:
 	q_ret
 
 
+
+; Station departures roll once after their original model-dependent turn.
+; Rejected rolls retain the ordinary cruise path without another attempt.
+    q_subr start_departure,global
+    clr.w departure_radius(a5)
+; A shot during the protected launch turn sets ANGRY but keeps that turn intact.
+; Do not enter cruise and erase the provocation before the next retarget slot.
+    cmp.w #typ_bounty,ship_type(a5)
+    bne.s .cruise
+    cmp.w #act_attack,attack_type(a5)
+    bne.s .cruise
+    btst #angry,flags(a5)
+    beq.s .cruise
+    move.w #log_attack,logic(a5)
+    clr.l target(a5) ; the player provoked it; normal nearest ranking resumes
+    clr.w on_course(a5)
+    move.w health(a5),pre_attack(a5)
+    rts
+.cruise:
+    move.w #log_cruise,logic(a5)
+    move.w type(a5),d0
+    sub.w #traders,d0
+    cmp.w #no_traders,d0
+    bhs.s .done
+    moveq #100,d2
+    jsr rand
+    move.w d0,d3
+    bsr departure_chance
+    cmp.w d0,d3
+    bhs.s .done
+    moveq #6,d2
+    jsr rand
+    addq.w #5,d0 ; inclusive 5..10 seconds
+    move.w d0,d3
+    bsr departure_hz
+    mulu.w d3,d0
+    add.l departure_clock(a6),d0
+    move.l d0,departure_deadline(a5)
+    move.w #-1,departure_radius(a5) ; armed across ordinary combat/evasion changes
+    move.w #log_departure_wait,logic(a5)
+.done:
+    rts
+
+; Normal departures use 50%; the same selection path supports 100% tests.
+    q_subr departure_chance,global
+    moveq #departure_jump_percent,d0
+    rts
+
+    q_subr do_departure_wait,global
+    bra do_cruising
+
+; Ordinary traders keep their deadline when attacked. A bounty hunter cancels
+; its jump on combat/provocation, including hits before its next RETARGET turn.
+; Destruction or ordinary bubble removal cancels it without creating a cloud.
+    q_subr departure_tick,global
+    cmp.w #typ_bounty,ship_type(a5)
+    bne.s .ordinary
+    cmp.w #act_attack,attack_type(a5) ; an escaped pilot cannot take the hull away
+    bne.s .cancel
+    btst #angry,flags(a5)
+    bne.s .cancel
+    cmp.l #no_target,target(a5)
+    bne.s .cancel
+    move.w logic(a5),d1
+    jsr combat_state
+    cmp.w #2,d0
+    beq.s .cancel
+.ordinary:
+    btst #remove,flags(a5)
+    bne.s .cancel
+    cmp.w #log_exploding,logic(a5)
+    beq.s .cancel
+    move.l departure_clock(a6),d0
+    sub.l departure_deadline(a5),d0
+    bmi.s .done
+    bra start_departure_cloud
+.cancel:
+    clr.w departure_radius(a5)
+.done:
+    rts
+
+; Mean bounding radius of the five equally likely departing trader models.
+; Read the installed model headers, including the selected graphics set.
+    q_subr departure_mean_radius,global
+    lea obj_data+traders*4,a0
+    moveq #0,d0
+    moveq #no_traders-1,d1
+.model:
+    move.l (a0)+,a1
+    add.w obj_rad-nodes(a1),d0
+    dbra d1,.model
+    add.w #no_traders/2,d0
+    divu.w #no_traders,d0
+    rts
+
+; Keep TYPE and SHIP_TYPE until normal removal balances their counters.
+; POINT replaces the hull; the cloud remains in the same world position.
+    q_subr start_departure_cloud,global
+    move.w #log_departure_cloud,logic(a5)
+    clr.w velocity(a5)
+    clr.w shield_flash(a5)
+    clr.w ai_laser(a5)
+    clr.w ai_laser_burst(a5)
+    clr.w ai_laser_cooldown(a5)
+    clr.l ai_laser_target(a5)
+    move.l #no_target,target(a5)
+    bclr #angry,flags(a5)
+    bset #point,flags(a5)
+    bset #invincible,flags(a5)
+    bset #no_radar,flags(a5)
+    clr.w in_sights(a6) ; DRAW_OBJECT ran before this transition
+    bsr departure_mean_radius
+    move.w d0,departure_radius(a5)
+    move.w d0,obj_rad(a5)
+    move.l departure_clock(a6),departure_deadline(a5)
+    move.l a5,a4
+    jsr target_lost ; release locks and missiles without a kill or salvage
+    lea objects(a6),a0
+    moveq #max_objects-1,d1
+.targets:
+    cmpa.l target(a0),a5
+    bne.s .beam
+    move.l #no_target,target(a0)
+.beam:
+    cmpa.l ai_laser_target(a0),a5
+    bne.s .next
+    clr.l ai_laser_target(a0)
+    clr.w ai_laser(a0)
+    clr.w ai_laser_burst(a0)
+.next:
+    lea obj_len(a0),a0
+    dbra d1,.targets
+    rts
+
+; One second from 1x to 2x, then one second from 2x to zero.
+; A paused game does not advance DEPARTURE_CLOCK. Screen FPS is irrelevant.
+    q_subr do_departure_cloud,global
+    bsr departure_hz
+    move.w d0,d2
+    move.l departure_clock(a6),d1
+    sub.l departure_deadline(a5),d1
+    cmp.l d0,d1
+    bhs.s .shrink
+    mulu.w departure_radius(a5),d1
+    divu.w d2,d1
+    add.w departure_radius(a5),d1
+    bra.s .radius
+.shrink:
+    add.l d0,d0
+    sub.l d1,d0
+    ble.s .finished
+    mulu.w departure_radius(a5),d0
+    add.l d0,d0
+    divu.w d2,d0
+    move.w d0,d1
+.radius:
+    move.w d1,obj_rad(a5)
+    rts
+.finished:
+    clr.w obj_rad(a5)
+    bset #remove,flags(a5)
+    rts
+
+    q_subr departure_hz,global
+    moveq #50,d0
+    ifne display_ntsc
+    moveq #60,d0
+    endc
+    rts
+
 * ---- LOCAL DATA ----
 
 * Table of logic vectors. The former photon slot is reserved and inert. The
 * last entry, LOG_AI_MISSILE, runs DO_LOCKED as well: a missile a ship fired
 * at another ship flies and detonates exactly like the player's, and the
 * separate logic value is what tells the two apart.
+
+; Cargo buys escape from an accepting pirate or the player who caused a drop.
+; Never acquire combat targets; a recycled/dead NPC cannot redirect the escape.
+	q_subr do_trade_flee
+	cmp.l #radar_range,obj_range(a5)
+	bhi discard_distant_object
+	move.l trade_threat(a5),d0
+	cmp.l #trade_player_threat,d0
+	beq.s .player
+	tst.l d0
+	beq .forward
+	move.l d0,a4
+	btst #in_use,flags(a4)
+	beq .forward
+	btst #remove,flags(a4)
+	bne .forward
+	cmp.w #log_exploding,logic(a4)
+	beq .forward
+	move.l trade_serial(a5),d0
+	cmp.l radio_instance(a4),d0
+	bne .forward
+	move.l xpos(a5),d0
+	sub.l xpos(a4),d0
+	move.l ypos(a5),d1
+	sub.l ypos(a4),d1
+	move.l zpos(a5),d2
+	sub.l zpos(a4),d2
+	bra.s .away
+.player:
+	movem.l xpos(a5),d0-d2 ; the player is the moving world origin
+.away:
+	move.l d0,d3
+	or.l d1,d3
+	or.l d2,d3
+	beq.s .forward ; coincident ships have no valid away vector
+	add.l xpos(a5),d0
+	add.l ypos(a5),d1
+	add.l zpos(a5),d2
+	clr.w on_course(a5)
+	jsr auto_pilot
+	moveq #6,d0
+	bra speed_control
+.forward:
+	move.w #1,on_course(a5)
+	moveq #6,d0
+	bra speed_control
 
 logic_vectors:
 
@@ -1055,13 +1457,7 @@ logic_vectors:
 	dc.l do_launch3b,do_launch4a,do_launch4b,do_circle,do_dock1a,do_dock1b
 	dc.l do_dock1c,do_dock2a,do_dock2b,do_dock3a,do_dock3b,do_dock3c
 	dc.l do_dock3d,do_dock4a,do_dock4b,do_dock5a,do_locked
-	dc.l do_abandoned
-
-* Table of laser damage range for ratings.
-
-damage:
-
-	dc.w 3,3,3,5,5,5,7,7,7
+	dc.l do_abandoned,do_departure_wait,do_departure_cloud,do_loot,do_trade_flee
 
 * List of colours for fragments.
 

@@ -7,6 +7,7 @@ init
 maths
 vector
 special
+planet
 main
 rotate
 attract
@@ -30,12 +31,18 @@ auto
 radar
 orbit
 combat
+loot
 tweak
 cargo
 equip
 options
 effects
 registration
+comm
+ai_comm
+courier
+ships
+shipgfx
 sky
 chkend
 checksum

@@ -2,33 +2,197 @@
 
 Modified Atari ST/Amiga Elite from Atari ST source code
 
-Release build configuration: `noprotect=yes commander=default laser=singlebeam aifiresound=no scannerlogo=no`
+Release build configuration: `noprotect=yes commander=default laser=singlebeam scannerlogo=no`
 
-## xx.xx.2029 V1.71
+## 30.11.2026 V2.11
 
+- Added AI trader cargo jettisoning under attack, with pirate acceptance, radio replies, and trader escape behavior.
+- Fixed hyperspace range circles and kept them centered on the current system when browsing, with proper clipping across Atari ST and all Amiga display modes.
+- Fixed D-key nearest-planet selection on the galactic chart for Atari ST and Amiga.
+- Added a K-key route finder with fewest-jump paths and persistent yellow routes on both charts for Atari ST and Amiga.
+
+## 29.11.2026 V2.10
+
+- Scaled missiles to 30% and cargo canisters to 50%, adjusting visibility and cargo pickup ranges.
+- Preserved missile proximity fuse distances.
+- Added a 50% chance for attacking pirates to collect jettisoned cargo; bounty hunters, police and aliens are excluded.
+- Added 10 pirate radio replies with an independent 50% chance when accepting cargo.
+- Reduced jettisoned cargo speed to 1–2.
+
+## 28.11.2026 V2.00
+
+- Fixed missile locking in all views, including those without a laser.
+- Ensured IFF works in all views.
+- Restored the military crosshair’s missing top pixel without shifting its aim.
+
+## 27.11.2026 V1.99
+
+- Added C64-style laser energy consumption for players and AI, with AI firing disabled below 5% energy.
+- Replaced the escape capsule with the C64 model, randomly colored blue or orange, on Atari ST and Amiga.
+
+## 20.11.2026 V1.98
+
+- Fixed Amiga rendering synchronization, high-balance ship and laser transactions on Atari and Amiga, and Linux build argument handling.
+
+## 11.11.2026 V1.97
+
+- Added pirate cargo collection and new salvage encounters with 4–8 containers, 1–2 pirates, and retaliation for cargo theft or destruction.
+- Added Fer-de-Lance bounty hunters and fixed their station-departure retaliation and abandoned-ship hyperspace behavior on Atari ST and Amiga.
+- Reduced station collision spheres to match model bounds, preventing premature impacts on Atari ST and Amiga.
+
+## 29.10.2026 V1.96
+
+- Added station trader hyperspace departures with a 50% chance and animated blue clouds on Atari ST and Amiga.
+- Optimized planet rendering with early visibility checks and cached vertex projections on Atari ST and Amiga.
+- Optimized horizon calculations and batched continent spans while preserving rendering accuracy.
+- Added procedural counts of 3–6 continents or craters, with eight vertices per continent.
+- Added 3D planet rotation with seeded direction and 30–120-minute periods tied to the STATUS clock.
+- Preserved the initial random planet orientation.
+- Added accelerated, frame-paced F7 rotation matching each planet’s rotation direction.
+- Fixed mouse cursor flickering during F7 planet animation.
+- Fixed the Atari ST issue preventing visible F7 planet rotation.
+- Added synchronized F7 display updates to prevent partially drawn planet artifacts on both platforms.
+
+## 7.10.2026 V1.95
+
+- Cloaking Device now delays S-zone cargo inspections until the player uncloaks inside the zone.
+- Added 10 departure messages for Offenders and Fugitives; Anarchy stations retain normal greetings.
+- Added 10 contraband warnings triggered by cargo inspections when entering the station S zone.
+
+## 6.10.2026 V1.94
+
+- Reworked Equipment and Goods icons to be more readable.
+- Energy Bomb is replaced by Zerion Sentinel I.F.F. Unit
+- Fixed Atari sound effects to mute properly when finished or interrupted, preventing end-of-sound rattling.
+- Fixed missaligned alien heads and bodies.
+
+## 5.10.2026 V1.93
+
+- Updated trader greetings to select players, pirates or other traders according to legal status and ships in the bubble.
+- Active Cloaking Device now suppresses all new radio messages and notification beeps, including AI-to-AI traffic.
+- Cargo ejection while cloaked no longer triggers legal penalties or station warnings.
+- Added a per-ship radio cooldown of 50 game frames (about 3 seconds), including off-screen and in-flight UI.
+- Player missile launches now provoke targeted AI ships and break their Scramble ID truce. Traders can protest at launch with a 50% chance, without repeating the message on impact. Preserved ECM, Python defensive behaviour and mission-specific AI.
+
+## 5.10.2026 V1.92
+
+- Fixed player and AI missiles disappearing when their target is destroyed; they now explode in place without extra damage or rewards.
+
+## 5.10.2026 V1.91
+
+- Fixed incorrect Yellow status during safe flight on Amiga and Atari ST; energy checks now use the ship’s actual energy level.
+- Fixed Amiga hyperspace countdown sound; incoming radio messages now use the same beep.
+- Removed the custom radio sound and the aifiresound option; AI firing remains silent.
+- Restored original Amiga identification sound, effect durations, repetitions and fades.
+- Fixed continuous Torus sound playback and shutdown.
+- Extended Amiga hyperspace and galactic jump animations to three seconds.
+- Fixed the Amiga Pulse laser’s rattling tail.
+
+## 4.10.2026 V1.90 First Feature Complete Release
+
+- Added situational AI radio messages for traders, pirates, police and Thargoids.
+- Set hyperspace and galactic jump timers to 3 seconds on Atari and 2 seconds on Amiga.
+- Fixed opposing steering inputs not fully cancelling roll or pitch.
+- Added a three-message comm queue with seven-second expiry and paused timers in UI.
+- Added station departure greetings, docking messages and illegal cargo-dumping warnings.
+- Added blinking player IDs in comm messages.
+- Updated Offender/Fugitive messages and Scramble ID docking restrictions; removed the Scramble ID legal penalty.
+- Limited docking clearance and denial messages to 2,000 units.
+- Fixed manual docking bypassing station refusal.
+- Police Vipers now carry at least Beam lasers.
+- Fixed guided missiles slowing down during turns.
+- Fixed visible planet redraw when returning from UI to 3D.
+- Added a dedicated short notification beep.
+- Added Scramble ID with persistent hidden registration, pirate truces and station penalties.
+- Removed the “Condition RED!” ambush message.
+- Changed Thargoid and Tharglet shield-hit flashes to orange.
+- Made W select cargo destinations on charts, with nonblocking “Docked!” feedback or a beep when unavailable.
+- Moved the 3D version/credits display to V; both keys only beep on unrelated UI screens.
+- Thargoids always use Beam; Tharglets always use Pulse. Both retain light-blue lasers.
+- Added a light-grey square while missile targeting awaits a lock; green identification takes priority.
+- Added Special Cargo contracts with Buy/Special tabs, mouse selection and contract details.
+- Added Special Cargo status display, delivery confirmation and rewards.
+- Reworked AI firing to match player laser behaviour: Pulse fires individual shots; Beam and Military produce continuous beams.
+- AI Pulse shots have a minimum 10-step interval.
+- AI Beam and Military fire bursts lasting 6–18 steps, with damage checks every 6/3 steps.
+- Added per-ship AI laser selection based on player rating: Pulse / Beam / Military probabilities of 90/7/3%, 70/21/9%, 50/35/15%.
+- Cougar always uses Beam; Constrictor uses Military; Thargoid and Tharglet retain their existing selection rules.
+- Target validity and aim are checked throughout each burst, including AI-versus-AI combat.
+- Every successful incoming laser hit retriggers the player’s impact sound.
+- Firing timers advance off-screen and reset when ships are created or removed.
+- Atari ST/Amiga: Comlete combat rewrite. Player and AI now uses same front/aft shields, energy banks and energy recharges. Unified player and AI shields, energy banks, recharge, weapon resistance, maximum speed, turning limits and missile capacity for all purchasable hulls. AI ships currently spawn without Energy Units.
+- Unified laser and guided-missile damage for player-versus-AI, AI-versus-player and AI-versus-AI combat. Removed the random AI damage multiplier while preserving existing aiming, hit probabilities and rating-based laser selection. Guided missiles now use 60 base damage.
+- Rebalanced hull durability relative to C64 Elite: Unbound, using Cobra Mk III as the reference. Separate missile resistance reproduces the reference missile hit counts.
+- Cougar and Constrictor now have finite laser resistance derived from their Military laser ratio. All laser classes can damage them during their vulnerable mission phases.
+- Preserved fractional damage so weaker lasers remain effective against heavily protected hulls.
+- Added a one-frame light-blue flash when an active front or rear shield is hit, including AI combat, missiles and surviving collisions. Distant spheres flash; dots and crosses do not. The effect expires off-screen and is suppressed when a collision destroys the ship.
+- Fixed missiles disappearing without an explosion when their target survives the impact.
+- Missile indicators now show zero to four slots according to hull capacity. Larger magazines display at most four loaded indicators while retaining their actual ammunition capacity.
+- Removed shields from the Worm / Escape Capsule while retaining energy recharge. Without recharge between hits, a fully charged capsule is destroyed by the sixth Pulse laser hit.
+- Added a green identification square while an I request is pending, including views without a laser. Successful identification clears it; U cancels identification and unarms the missile. Adjusted the square one logical pixel upward.
+- Remapped Planet Data ship miniature colours to the closest available original shades without changing the planet or inhabitant palette. Supports Planets ON/OFF and scaled Amiga displays.
+- Added in-flight compass switching with N between planet/station and star guidance, with NavLock: Planet/Station and NavLock: Star messages. Compass mode resets to Planet/Station after station launch, hyperspace or galactic jumps, starting a new game, and loading a commander.
+- New games and Default Jameson now start in an Adder at Lave, with 100 Cr, Harmless rating, a front pulse laser, 6.0 LY of fuel and one missile.
+- Atari ST/Amiga: Increased missile damage against AI ships from 40 to 60. Incoming missiles retain their 48-point base damage against the player.
+- Atari ST/Amiga: Cougar now follows normal collision rules. Destroying it by ramming ends its mission without bounty or a Cloaking Device canister. Laser and successful missile kills retain the reward drop.
+- Death animation now spawns one cargo canister per started tonne, including kg/g cargo, capped at four; empty holds spawn none (Atari/Amiga).
+- Fixed Amiga palette conversion engine glow and cursor flashes.
+- Amiga: added DblPAL 640 x 512 mode.
+- Amiga: the local chart's range circle is solid in hires and interlace
+- Fixed Amiga planet inhabitant colours by correctly converting Atari ST palette values to native Amiga RGB.
+- Fixed Atari and Amiga death animations to use the same player ship colour variants as Shipyards and UI portraits.
+- Clearer memory message, in some cases: on a 1 MB machine short of Chip RAM, the game now says so instead of failing to load.
+- Faster copies and clears: fixed-length copy and clear loops move four bytes at a time instead of one or two, and large clears avoid clr, which is slow up to the 68030.
+- Steadier 68020 speed: the busiest drawing code sits where a 68020 reads it fastest.
+- Unused MOVE16 code removed: nothing called it any more, and on a 68040 or 68060 it clears Fast RAM slower than plain moves.
+- Less repeated code: pieces written out several times are now shared.
+
+## xx.xx.2026 V1.81 Planet tech preview
+
+- Hyperspace countdown now pulses red in sync with the tunnel text and ship engines.
+- Improved inhabitant colour mapping and added random planet rotation on station launch with Planets ON.
+- Refresh cockpit instruments on both screen buffers after a system reset, fixing the stale speed gauge after relaunching from a station without touching the throttle.
+- Moved Planets above Reset Game / Exit Program. Restricted continents to valid planet colours, mapped yellow and UI brown to steady red, and matched rendered Planet Data colours to flight colours while preserving the original bitmap and inhabitant palette when Planets is OFF.
+- Empty Inventory now opens the Cargo Hold Inventory screen with a centred message, both docked and in flight, instead of a cockpit notification or blocking dialog on Atari ST and Amiga.
+- Added the saved Planets ON/OFF option. ON also replaces the Planet Data bitmap with the selected planet rendered at zero rotation; OFF retains the original plain globe and bitmap. New games and older commanders default to OFF; newly saved commanders retain their selected setting.
+- Added seeded surface details around the entire planet on Atari and Amiga: solid irregular blue/light blue seas on green/light green worlds, green/light green continents on blue/light blue worlds, and dark grey craters on light grey worlds. Each planet's seed selects one detail shade; other planet colours get differently coloured continents. Details appear from a 24-pixel logical diameter. Hyperspace arrivals choose a new longitude while preserving the map; crater rays have varied lengths and directions.
+
+## xx.xx.2026 V1.80 Flyable ships preview
+	
+- Stopped exporting the unused Cobra from panels.png on Atari ST and Amiga, preserving the PNG artwork and bitmap IDs while saving 3,268 disk bytes and 4,084 bytes of bitmap RAM (8,164 in HIRES, 16,324 in HIRES-LACED).
+- Replaced disk-based ship atlases with native model rendering on Atari ST and Amiga: generate all Shipyards tiles at startup and only the current hull's Status and Planet Data views on new game, load or purchase; keep fixed image sizes across display modes and isolated memory buffers. Original PNGs remain archived in resources/gfx_assets; obsolete PNG generation files were removed.
+- Fixed polygon and line clipping overflows causing screen corruption and white flashing, protected vertex buffers, and limited flight message width; verified on Atari and Amiga, including WIDE, HIRES, HIRES-LACED and shadowcopy=changes.
+- Faster Amiga rendering where Chip RAM is the bottleneck. The flight view sends Chip RAM only what changed, and drawing that goes straight to the screen touches each screen word once.
+- New build option shadowcopy=changes (default), counter (frame-time line also shows pieces sent), all (copy everything every frame, for comparison).
+- Loading fix. On a 68040 (ACA1240) in pal-hireslace the game could freeze on the loading picture: BITMAPS.IMG read into the second screen sometimes arrived corrupted and the loader looped forever. Files now load through workspace buffers, and a failed or short read exits instead of hanging.
+- New Amiga screen ELITE.WIDE.DBLPAL-HIRES (display=dblpal-hires): 640 x 512 like PAL-HIRESLACE, without interlace flicker and slightly faster. Needs AGA and a 27 kHz monitor.
+
+## 23.09.2026 V1.71
+
+- Better cockpit panel bitmap for wide variants.
 - Amiga builds with `frame=no` now compile `gfx/cockpit_noframe.png` for `altgfx=no` or `gfx_alt/cockpit_noframe.png` for `altgfx=yes` into `COCKPIT.PC1`, using the cockpit palette in all WIDE, HIRES and HIRES LACED modes. Builds with `frame=yes` use `cockpit.png` from the selected graphics directory.
 - Added NES-inspired Energy Bomb electrical arcs on Atari ST and Amiga. Two light-blue zigzags change every rendered flight frame for the sound effect's duration, scale to framed, WIDE, HIRES and interlaced viewports, and leave no trails in either screen buffer.
 - Fixed Energy Bomb activation audio on Atari ST and Amiga: successful blasts now play one dedicated effect instead of individual ship explosion sounds. Atari ST uses its original bomb effect; Amiga uses a new sample based on it. Failed activations retain the error beep and do not consume the bomb.
 
-## 22.09.2029 V1.70
+## 22.09.2026 V1.70
 
 - Wide flight view, with six screens to choose from: PAL or NTSC, each in lores, hires and hires interlaced.
 - Faster flight view and the view reaching the top of the screen.
 - Changed the AI laser damage multiplier from 1–3 to an equally weighted 2 or 3 for both player and AI targets on Atari and Amiga; updated documentation.
 
-## 21.09.2029 V1.68
+## 21.09.2026 V1.68
 
 - Reduced the AI laser damage multiplier from 2–4 to 1–3 for both player and AI targets on Atari and Amiga; updated documentation.
 
-## 21.09.2029 V1.67
+## 21.09.2026 V1.67
 
 - Fixed encounter ships spawning beyond scanner range by reducing the leader’s maximum spawn radius on Atari and Amiga.
 
-## 21.09.2029 V1.66
+## 21.09.2026 V1.66
 
 - Fixed random encounters to replace 50% of pirate spawns during both normal flight and torus travel on Atari and Amiga, preserving mission spawns.
 
-## 20.09.2029 V1.65
+## 20.09.2026 V1.65
 
 - Fixed intermittent energy-bank flickering during Game Over on Atari ST and Amiga caused by repeatedly restoring stale radar backgrounds.
 - Added trader convoy encounters (1–2 ships, weight 2) on Atari ST and Amiga, maintaining formation and a shared cruising speed until combat.

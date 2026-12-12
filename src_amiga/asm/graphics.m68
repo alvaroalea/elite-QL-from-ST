@@ -22,6 +22,9 @@
 	ifne blit_ok
 	xref wait_clear,graphics_base,blitter_owned
 	endc
+	ifne shadow_ok
+	xref mirror_ptr,mirror_valid,mirror_full,mirror_blank
+	endc
 	xref locate,display_char,str_copy,circle_trigs,wait_key
 	xref left_arm,right_arm,monst,random,bitmap_bank
 
@@ -29,7 +32,7 @@
 
 persistance: equ 30 ; persistance of text
 rest_phase: equ 25 ; length of rest phase
-max_vert: equ 15 ; max # vertices per panel
+max_vert: equ 16 ; the clipped Letter I can grow from twelve vertices to sixteen
 
 * ---- LOCAL STORAGE ----
 
@@ -52,6 +55,12 @@ flare: rs.w 1 ; flare bits
 vertex_list1: rs.b node_len*max_vert ; vertex list #1
 vertex_list2: rs.b node_len*max_vert ; vertex list #2
 which_list: rs.l 1 ; ptr: which list to use next
+message_pulse: rs.w 1 ; current message uses the engine/tunnel pulse colour
+batch_ready: rs.w 1 ; span counts initialized; END clears the touched rows
+batch_active: rs.w 1 ; collect a continent instead of painting each triangle
+batch_min: rs.w 1 ; touched physical screen rows
+batch_max: rs.w 1
+batch_remaining: rs.w 1 ; intervals left in the current output row
 
 	q_end_vars graphics
 
@@ -124,17 +133,25 @@ q_graphics_m68_6\@:
 * Regs:  D1 and A0 corrupt.
 * Subr:  None
 
+	cnop 0,4
 	q_subr dot_to_addr,global
 
     move.w d0,-(sp)
     ifne shadow_ok
     clr.w in_shadow ; a row of the flight view goes to the shadow, the rest does not
-    tst.w shadow_live
-    beq.s .screen
     cmp.w #y_top,d1
     blo.s .screen
     cmp.w #y_top+y_size,d1
     bhs.s .screen
+    tst.w shadow_live
+    bne.s .to_shadow
+; Outside the window the shadow is live, a flight view row is written straight
+; to Chip RAM, behind both mirrors' backs.
+    tst.l shadow_base
+    beq.s .screen
+    clr.w mirror_valid ; neither mirror knows its buffer any more
+    bra.s .screen
+.to_shadow:
     move.w #-1,in_shadow
 .screen:
     endc
@@ -149,7 +166,7 @@ q_graphics_m68_6\@:
     ifne shadow_ok
     tst.w in_shadow
     beq.s .based
-    move.l view_base,a0
+    move.l shadow_base,a0
 .based:
     endc
     adda.l d1,a0
@@ -172,6 +189,7 @@ q_graphics_m68_6\@:
 * Regs:  ?
 * Subr:  ?
 
+	cnop 0,4
 	q_subr clear_image,global
 
 .wait:
@@ -184,19 +202,29 @@ q_graphics_m68_6\@:
     move d0,frame_start(a6)
     endc
     ifne shadow_ok
-    clr.w shadow_live
     move.l shadow_base,d0
     beq.s .screen_clear
-    move.w #-1,shadow_live
+; The transfer hands over the viewport it replaced already emptied. Only a frame
+; that was drawn and never carried, which leaves the shadow still live, can have
+; left anything in it, and then the whole of it is emptied.
+    tst.w shadow_live
+    beq.s .shadow_ready
     move.l d0,a0
-    bra.s .cleared_base
+    moveq #0,d0
+    move.w #view_bytes/16-1,d1
+.shadow_wipe:
+    move.l d0,(a0)+
+    move.l d0,(a0)+
+    move.l d0,(a0)+
+    move.l d0,(a0)+
+    dbra d1,.shadow_wipe
+.shadow_ready:
+    move.w #-1,shadow_live
+    bra .cleared
 .screen_clear:
     endc
     move.l scr_base(a6),a0
-    lea y_top*row_stride+x_left/8(a0),a0
-    ifne shadow_ok
-.cleared_base:
-    endc
+    lea view_offset(a0),a0
     ifne blit_ok
     tst.b clear_blit ; a 68000, so the blitter fills while the CPU moves on
     beq.s .no_blit
@@ -206,30 +234,6 @@ q_graphics_m68_6\@:
     bsr begin_clear
     bra .cleared
 .no_blit:
-    endc
-    ifne clear_burst_ok
-    tst.b clear_burst ; 68040 or better, so MOVE16 exists
-    beq .spans
-    moveq #0,d0
-    move #clear_bursts,d7
-    move.l a0,d1
-    and.w #15,d1 ; AmigaDOS aligns a hunk to eight bytes, not sixteen
-    beq.s .lines
-    cmp.w #8,d1
-    bne .spans
-    subq #1,d7 ; a long pair covers the half line at each end
-    move.l d0,(a0)+
-    move.l d0,(a0)+
-.lines:
-    subq #1,d7
-.line:
-    native_clear_burst
-    dbra d7,.line
-    tst.w d1
-    beq .cleared
-    move.l d0,(a0)+
-    move.l d0,(a0)+
-    bra .cleared
     endc
 .spans:
     moveq #0,d0
@@ -277,13 +281,8 @@ begin_rasterising:
 ; Raster lines since the last frame counter reset, for the frame time readings.
 raster_line:
     move.l $dff004,d0 ; VPOSR and VHPOSR in one access
-    move.l d0,d1
-    swap d1
-    and.w #1,d1 ; the ninth bit of the line number
-    lsl.w #8,d1
-    lsr.w #8,d0
-    and.w #$ff,d0
-    or.w d1,d0
+    lsr.l #8,d0 ; V10-V8 from VPOSR land above V7-V0, as VBEAMPOS reads them
+    and.w #$7ff,d0
     move frame_count(a6),d1
     mulu #field_lines,d1
     add d1,d0
@@ -323,6 +322,12 @@ frame_text_y: equ 0 ; the top row of the screen
 	move draw_lines(a6),d0
 	bsr .clamp
 	add d0,draw_sum(a6)
+	ifne shadow_count
+	moveq #0,d0
+	move blocks_sent(a6),d0
+	clr blocks_sent(a6)
+	add.l d0,blocks_sum(a6)
+	endc
 	q_inc frame_ticks(a6)
 	cmp #frame_hold,frame_ticks(a6)
 	blo.s .print
@@ -342,6 +347,12 @@ frame_text_y: equ 0 ; the top row of the screen
 	clr draw_sum(a6)
 	bsr .millis
 	move d0,draw_ms(a6)
+	ifne shadow_count
+	move.l blocks_sum(a6),d0
+	clr.l blocks_sum(a6)
+	lsr.l #4,d0 ; frame_hold readings
+	move d0,blocks_held(a6)
+	endc
 .print:
 	q_push text_ink(a6) ; the game's text state is not ours to change
 	q_push text_paper(a6)
@@ -370,17 +381,35 @@ frame_text_y: equ 0 ; the top row of the screen
 	jsr print_char
 	move clear_ms(a6),d0
 	bsr .digits
-	moveq #art_cols-4,d0 ; the flags sit at the right edge, clear of the view name
+	ifne shadow_ok*(shadow_count+shadow_every) ; only these builds say what crosses
+	tst.l shadow_base ; and only when there is a shadow to carry it
+	beq.s .no_blocks
+	moveq #art_cols-14,d0 ; right of the view name, one column clear of the flags
+	moveq #frame_text_y,d1
+	jsr locate
+	move #y_size*row_blocks,d0 ; every piece the view has
+	bsr .count
+	moveq #'/',d0
+	jsr print_char
+	ifne shadow_count
+	move blocks_held(a6),d0 ; and the ones that crossed
+	bsr .count
+	endc
+	ifne shadow_every
+	moveq #'A',d0 ; every one of them crosses
+	jsr print_char
+	moveq #'L',d0
+	jsr print_char
+	moveq #'L',d0
+	jsr print_char
+	endc
+.no_blocks:
+	endc
+	moveq #art_cols-3,d0 ; the flags sit at the right edge, clear of the view name
 	moveq #frame_text_y,d1
 	jsr locate
 	move cpu_level,d0
 	add #'0',d0
-	jsr print_char
-	moveq #'.',d0
-	tst.b clear_burst
-	beq.s .no_burst
-	moveq #'M',d0 ; the MOVE16 clear
-.no_burst:
 	jsr print_char
 	moveq #'.',d0
 	tst.b maths_fast
@@ -435,6 +464,10 @@ frame_text_y: equ 0 ; the top row of the screen
 	and.l #$ffff,d0
 	move #$8000+3,d1 ; fixed field, three digits
 	jmp print_number
+.count:
+	and.l #$ffff,d0
+	move #$8000+4,d1 ; fixed field, four digits
+	jmp print_number
 	endc
 
 	rts
@@ -483,7 +516,7 @@ frame_text_y: equ 0 ; the top row of the screen
 	move.l (sp)+,a6
 	st blitter_owned
 	move.l scr_base(a6),a0
-	lea y_top*row_stride+x_left/8(a0),a0
+	lea view_offset(a0),a0
 	lea $dff000,a1
 	move.w #$0100,$40(a1) ; BLTCON0: D only, minterm zero
 	clr.w $42(a1) ; BLTCON1: ascending, no fill
@@ -499,6 +532,7 @@ frame_text_y: equ 0 ; the top row of the screen
 	q_ret
 
 
+	cnop 0,4
 	q_subr swap_screen,global
 
 	ifne frametime
@@ -512,30 +546,204 @@ frame_text_y: equ 0 ; the top row of the screen
 .untimed:
 	movem.l (sp)+,d0-d1
 	endc
-	ifne blit_ok
-	jsr wait_clear ; nothing is presented while the blitter is still filling it
-	endc
+	q_wait_clear ; nothing is presented while the blitter is still filling it
 	ifne frametime
 	movem.l d0-d7/a0-a6,-(sp) ; the held reading, before the copy carries it out
 	bsr show_frame_time
 	movem.l (sp)+,d0-d7/a0-a6
 	endc
 	ifne shadow_ok
-	tst.w shadow_live ; the whole flight view, in one run to Chip RAM
-	beq.s .no_shadow
-	movem.l d0-d7/a0-a2,-(sp)
+	tst.w shadow_live ; the flight view, carried to Chip RAM where it changed
+	beq .no_shadow
+	movem.l d0-d7/a0-a5,-(sp)
 	clr.w shadow_live
-	move.l shadow_base,a0
-	move.l scr_base(a6),a1
-	lea y_top*row_stride(a1),a1
-	move.w #view_bytes/32-1,d0
+	move.l shadow_base,a0 ; the frame as it was drawn
+	lea mirror_ptr,a5 ; the viewport holding what the target buffer shows
+	move.l mirror_blank,a3 ; and the rows that buffer shows empty
+	move.l scr_base(a6),a2
+	lea mirror_valid,a4
+	cmp.l screen1_ptr(a6),a2
+	beq.s .mirror_chosen
+	addq.l #4,a5
+	lea y_size(a3),a3
+	addq.l #1,a4
+.mirror_chosen:
+	move.l (a5),a1
+	lea y_top*row_stride(a2),a2 ; the viewport of the target buffer
+	ifne shadow_every
+	st mirror_full ; a comparison build sends every piece every frame
+	endc
+	ifeq shadow_every
+	tst.b (a4) ; a mirror of unknown contents sends every piece
+	seq mirror_full
+	endc
+	st (a4) ; and it is known again once this frame has crossed
+	sub.l a4,a4 ; a zero, for emptying the mirror as it is read
+; The mirror and the buffer are reached from the shadow pointer through an
+; index, so each piece moves one pointer instead of three.
+	sub.l a0,a1
+	sub.l a0,a2
+	moveq #0,d7 ; row
 .shadow_row:
-	movem.l (a0)+,d1-d7/a2
-	movem.l d1-d7/a2,(a1)
-	lea 32(a1),a1
-	dbra d0,.shadow_row
-	movem.l (sp)+,d0-d7/a0-a2
-.no_shadow:
+	move.w #row_blocks-1,d4
+	tst.b mirror_full
+	bne .shadow_full
+	tst.b (a3,d7.w)
+	bne .shadow_onto_blank
+; The buffer shows something in this row. Each piece is compared and only a
+; piece that differs is written, and the row is tested for anything only until
+; the first piece that holds it. The mirror is drawn into next, so each piece
+; of it is emptied once it has been compared.
+.shadow_compare:
+	movem.l (a0)+,d0-d3
+	move.l d0,d5
+	or.l d1,d5
+	or.l d2,d5
+	or.l d3,d5
+	cmp.l -16(a0,a1.l),d0
+	bne.s .shadow_send
+	cmp.l -12(a0,a1.l),d1
+	bne.s .shadow_send
+	cmp.l -8(a0,a1.l),d2
+	bne.s .shadow_send
+	cmp.l -4(a0,a1.l),d3
+	bne.s .shadow_send
+.shadow_compared:
+	move.l a4,-16(a0,a1.l)
+	move.l a4,-12(a0,a1.l)
+	move.l a4,-8(a0,a1.l)
+	move.l a4,-4(a0,a1.l)
+	tst.l d5
+	dbne d4,.shadow_compare
+	beq .shadow_row_empty ; ran out with nothing in the row
+	dbra d4,.shadow_rest
+	bra .shadow_row_full
+.shadow_send:
+	movem.l d0-d3,-16(a0,a2.l)
+	ifne frametime*shadow_count
+	addq.w #1,blocks_sent(a6)
+	endc
+	bra.s .shadow_compared
+.shadow_rest:
+	movem.l (a0)+,d0-d3
+	cmp.l -16(a0,a1.l),d0
+	bne.s .shadow_rest_send
+	cmp.l -12(a0,a1.l),d1
+	bne.s .shadow_rest_send
+	cmp.l -8(a0,a1.l),d2
+	bne.s .shadow_rest_send
+	cmp.l -4(a0,a1.l),d3
+	beq.s .shadow_rest_held
+.shadow_rest_send:
+	movem.l d0-d3,-16(a0,a2.l)
+	ifne frametime*shadow_count
+	addq.w #1,blocks_sent(a6)
+	endc
+.shadow_rest_held:
+	move.l a4,-16(a0,a1.l)
+	move.l a4,-12(a0,a1.l)
+	move.l a4,-8(a0,a1.l)
+	move.l a4,-4(a0,a1.l)
+	dbra d4,.shadow_rest
+	bra .shadow_row_full
+; The buffer shows this row empty, and so does its mirror, which therefore needs
+; no emptying. A frame rarely draws into such a row, so the row is tested whole
+; first, eight longs at a time, and gone through piece by piece only if it holds
+; anything.
+.shadow_onto_blank:
+	moveq #0,d5
+	move.w #row_stride/32-1,d6
+.shadow_blank_scan:
+	or.l (a0)+,d5
+	or.l (a0)+,d5
+	or.l (a0)+,d5
+	or.l (a0)+,d5
+	or.l (a0)+,d5
+	or.l (a0)+,d5
+	or.l (a0)+,d5
+	or.l (a0)+,d5
+	dbra d6,.shadow_blank_scan
+	tst.l d5
+	beq .shadow_row_empty
+	lea -row_stride(a0),a0
+	moveq #0,d6 ; nothing sent from the row yet
+.shadow_blank_piece:
+	movem.l (a0)+,d0-d3
+	move.l d0,d5
+	or.l d1,d5
+	or.l d2,d5
+	or.l d3,d5
+	beq.s .shadow_blank_skip
+	moveq #1,d6
+	movem.l d0-d3,-16(a0,a2.l)
+	ifne frametime*shadow_count
+	addq.w #1,blocks_sent(a6)
+	endc
+.shadow_blank_skip:
+	dbra d4,.shadow_blank_piece
+	tst.w d6
+	beq .shadow_row_empty
+	bra .shadow_row_full
+; Nothing is known of the buffer, so every piece crosses. The mirror's own
+; contents are still known, so it is emptied only where it held anything.
+.shadow_full:
+	moveq #0,d6
+	tst.b (a3,d7.w)
+	bne.s .shadow_full_bare
+.shadow_full_piece:
+	movem.l (a0)+,d0-d3
+	move.l d0,d5
+	or.l d1,d5
+	or.l d2,d5
+	or.l d3,d5
+	beq.s .shadow_full_zero
+	moveq #1,d6
+.shadow_full_zero:
+	movem.l d0-d3,-16(a0,a2.l)
+	move.l a4,-16(a0,a1.l)
+	move.l a4,-12(a0,a1.l)
+	move.l a4,-8(a0,a1.l)
+	move.l a4,-4(a0,a1.l)
+	ifne frametime*shadow_count
+	addq.w #1,blocks_sent(a6)
+	endc
+	dbra d4,.shadow_full_piece
+	tst.w d6
+	beq.s .shadow_row_empty
+	bra.s .shadow_row_full
+.shadow_full_bare:
+	movem.l (a0)+,d0-d3
+	move.l d0,d5
+	or.l d1,d5
+	or.l d2,d5
+	or.l d3,d5
+	beq.s .shadow_full_bare_zero
+	moveq #1,d6
+.shadow_full_bare_zero:
+	movem.l d0-d3,-16(a0,a2.l)
+	ifne frametime*shadow_count
+	addq.w #1,blocks_sent(a6)
+	endc
+	dbra d4,.shadow_full_bare
+	tst.w d6
+	beq.s .shadow_row_empty
+.shadow_row_full:
+	sf (a3,d7.w) ; the buffer now shows something in this row
+	bra.s .shadow_row_next
+.shadow_row_empty:
+	st (a3,d7.w)
+.shadow_row_next:
+	addq.w #1,d7
+	cmp.w #y_size,d7
+	blo .shadow_row
+	move.l shadow_base,d0 ; what was drawn is what the buffer now shows
+	move.l (a5),shadow_base ; and the emptied mirror it replaces is drawn into next
+	move.l d0,(a5)
+	movem.l (sp)+,d0-d7/a0-a5
+	bra.s .shadow_done
+.no_shadow: ; a frame drawn straight to Chip RAM: neither mirror knows its buffer
+	clr.w mirror_valid
+.shadow_done:
 	endc
 	ifne frametime
 	movem.l d0-d1,-(sp) ; read the work before the wait for the vertical blank
@@ -578,25 +786,35 @@ frame_text_y: equ 0 ; the top row of the screen
 
 	q_subr disp_message,global
 
-	lea text_buffer(a6),a1 ; copy string into buffer
-	jsr str_copy
-	lea text_buffer(a6),a0 ; calculate length of string
-	moveq #-1,d0
-q_graphics_m68_11:
-	q_inc d0
-	tst.b (a0)+
-	bne q_graphics_m68_11
-q_graphics_m68_12:
-	sub #no_cols,d0 ; centre in window
+	clr.w message_pulse(a6) ; ordinary replacements retain the caller's ink
+	lea text_buffer(a6),a1 ; one plain-text row, bounded by the flight viewport
+	moveq #0,d0
+.copy:
+	move.b (a0)+,d1
+	beq.s .copied
+	cmp.b #32,d1 ; control bytes must not move the text cursor outside the view
+	bhs.s .printable
+	moveq #' ',d1
+.printable:
+	move.b d1,(a1)+
+	addq.w #1,d0
+	cmp.w #no_cols,d0
+	blo.s .copy
+.copied:
+	clr.b (a1)
+	sub #no_cols,d0 ; centre only the characters that will be drawn
 	neg d0
+	addq.w #1,d0
 	lsr #1,d0
-; Quelo: 	if <cs> then
-	bcc q_graphics_m68_13
-	q_inc d0
-q_graphics_m68_13:
 	move d0,text_offset(a6)
 	move #-persistance,text_frames(a6) ; set persistance counter
 
+	q_ret
+
+	q_subr disp_pulse_message,global
+
+	bsr disp_message
+	move.w #1,message_pulse(a6)
 	q_ret
 
 
@@ -654,6 +872,10 @@ q_graphics_m68_17:
 	move #rest_phase,(a0)
 	bra q_graphics_m68_20
 q_graphics_m68_19:
+	tst.w message_pulse(a6)
+	beq.s .message_ink_ready
+	moveq #pulse,d0
+.message_ink_ready:
 	move #trans,d1 ; set text colour
 	jsr text_colour
 	move text_offset(a6),d0 ; position cursor
@@ -723,61 +945,25 @@ q_graphics_m68_25:
 	btst #3,d4 ; outside top edge ?
 ; Quelo: 	if <ne> then.s						yes
 	beq q_graphics_m68_27
-	move d2,d4 ; (x2-x1)
-	sub d0,d4
-	move #y_max,d5 ; (y_max-y1)
-	sub d1,d5
-	muls d5,d4 ; multiply
-	move d3,d5 ; (y2-y1)
-	sub d1,d5
-	divs d5,d4 ; divide
-	add d4,d0 ; +x1
-	move #y_max,d1 ; y1 = y_max
+	bsr intersect_top ; use the overflow-safe polygon intersection
 	bra c_line ; check clipping again
 q_graphics_m68_27:
 	btst #2,d4 ; outside bottom edge ?
 ; Quelo: 	if <ne> then.s						yes
 	beq q_graphics_m68_29
-	move d2,d4 ; (x2-x1)
-	sub d0,d4
-	move #y_min,d5 ; (y_min-y1)
-	sub d1,d5
-	muls d5,d4 ; multiply
-	move d3,d5 ; (y2-y1)
-	sub d1,d5
-	divs d5,d4 ; divide
-	add d4,d0 ; +x1
-	move #y_min,d1 ; y1 = y_min
+	bsr intersect_bottom ; use the overflow-safe polygon intersection
 	bra c_line ; check clipping again
 q_graphics_m68_29:
 	btst #1,d4 ; outside right edge ?
 ; Quelo: 	if <ne> then.s						yes
 	beq q_graphics_m68_31
-	move d3,d4 ; (y2-y1)
-	sub d1,d4
-	move #x_max,d5 ; (x_max-x1)
-	sub d0,d5
-	muls d5,d4 ; multiply
-	move d2,d5 ; (x2-x1)
-	sub d0,d5
-	divs d5,d4 ; divide
-	add d4,d1 ; +y1
-	move #x_max,d0 ; x1 = x_max
+	bsr intersect_right ; use the overflow-safe polygon intersection
 	bra c_line ; check clipping again
 q_graphics_m68_31:
 	btst #0,d4 ; outside left edge ?
 ; Quelo: 	if <ne> then.s						yes
 	beq q_graphics_m68_33
-	move d3,d4 ; (y2-y1)
-	sub d1,d4
-	move #x_min,d5 ; (x_min-x1)
-	sub d0,d5
-	muls d5,d4 ; multiply
-	move d2,d5 ; (x2-x1)
-	sub d0,d5
-	divs d5,d4 ; divide
-	add d4,d1 ; +y1
-	move #x_min,d0 ; x1 = x_min
+	bsr intersect_left ; use the overflow-safe polygon intersection
 	bra c_line ; check clipping again
 q_graphics_m68_33:
 
@@ -798,17 +984,18 @@ q_graphics_m68_33:
 * Regs: ?
 * Subr: ?
 
+	cnop 0,4
 	q_subr c_plotxy,global
 
-	ifne display_hires+display_lace
-	movem.w d0/d1,-(sp) ; a dot keeps its size, and an interlaced one has to
-	bsr c_plot_dot      ; reach both fields or it flickers at half the rate
+	ifne display_hires+display_tall
+	movem.w d0/d1,-(sp) ; one logical dot: two pixels in hires, two rows when tall
+	bsr c_plot_dot
 	ifne display_hires
 	movem.w (sp),d0/d1
 	addq.w #1,d0
 	bsr c_plot_dot
 	endc
-	ifne display_lace
+	ifne display_tall
 	movem.w (sp),d0/d1
 	subq.w #1,d1 ; one row down the screen
 	bsr c_plot_dot
@@ -1058,6 +1245,7 @@ q_graphics_m68_47:
 * Regs:  ?
 * Subr:  ?
 
+	cnop 0,4
 	q_subr circle_horiz
 
 	movem d5-d6,-(sp) ; save circle parameters
@@ -1129,17 +1317,11 @@ circle_horiz_done:
 
 	q_subr block,global
 
-	ifne blit_ok
-	jsr wait_clear
-	endc
-	ifne display_hires
-	add.w d0,d0 ; logical units to physical pixels
-	add.w d3,d3
-	endc
-	ifne display_lace
-	add.w d1,d1
-	add.w d4,d4
-	endc
+	q_wait_clear
+	q_display_x d0 ; logical units to physical pixels
+	q_display_x d3
+	q_display_y d1
+	q_display_y d4
 	bsr dot_to_addr ; calculate screen address
 	movem.l d0/d3/d4/a0,-(sp) ; save parameters
 	q_dec d4 ; adjust depth for DBRA
@@ -1209,7 +1391,7 @@ q_graphics_m68_63:
 	beq.s .flip     ; goes to the other one at the same offset, not to a flip
 	move.l d1,-(sp)
 	move.l a0,d1
-	sub.l view_base,d1
+	sub.l shadow_base,d1
 	move.l scr_base(a6),d0
 	jsr amiga_flip_address
 	add.l d1,d0
@@ -1383,7 +1565,7 @@ q_graphics_m68_73:
     move.l a0,a1
     move.w d4,d6
 .row:
-    native_plot d0,a2,a1,d7
+    native_plot d0,a2,a1,d7,d1
     lea row_stride(a1),a1
     dbra d6,.row
     addq.l #2,a0
@@ -1560,10 +1742,10 @@ q_graphics_m68_81:
 
 	q_display_x d0 ; logical units to physical pixels
 	q_display_y d1
-	ifeq display_hires+display_lace
+	ifeq display_hires+display_tall
 	bra plotxy
 	endc
-	ifne display_hires+display_lace
+	ifne display_hires+display_tall
 	movem.w d0/d1,-(sp) ; one logical pixel covers a block of physical ones
 	bsr plotxy
 	ifne display_hires
@@ -1571,7 +1753,7 @@ q_graphics_m68_81:
 	addq.w #1,d0
 	bsr plotxy
 	endc
-	ifne display_lace
+	ifne display_tall
 	movem.w (sp),d0/d1
 	addq.w #1,d1
 	bsr plotxy
@@ -1586,6 +1768,7 @@ q_graphics_m68_81:
 	rts
 	endc
 
+	cnop 0,4
 	q_subr plotxy,global
 
     bsr dot_to_addr
@@ -1595,7 +1778,7 @@ q_graphics_m68_81:
     lsl.w d0,d1
     move.w d1,d0
     move.l colour_ptr(a6),a1
-    native_plot d0,a1,a0,d2
+    native_plot d0,a1,a0,d2,d1
     rts
 
 
@@ -1617,14 +1800,10 @@ q_graphics_m68_81:
 
 	q_subr ui_line,global
 
-	ifne display_hires
-	add.w d0,d0 ; logical units to physical pixels
-	add.w d2,d2
-	endc
-	ifne display_lace
-	add.w d1,d1
-	add.w d3,d3
-	endc
+	q_display_x d0 ; logical units to physical pixels
+	q_display_x d2
+	q_display_y d1
+	q_display_y d3
 	bra line
 
 	q_subr line,global
@@ -1638,9 +1817,9 @@ q_graphics_m68_81:
 	bls q_graphics_m68_85
 	exg d0,d2
 q_graphics_m68_85:
-	ifne display_lace
-; A horizontal line covers one physical row, so it shows in one field only.
-; Draw the other row of the pair as well. Toggling the low bit keeps both
+	ifne display_tall
+; A horizontal line covers one physical row, half a logical one on a tall
+; screen. Draw the other row of the pair as well. Toggling the low bit keeps both
 ; inside the viewport, which starts on an even row and has an even height.
 	movem.l d0/d1/d2,-(sp)
 	jsr dot_to_addr
@@ -1674,6 +1853,8 @@ q_graphics_m68_89:
 	lea bit_masks(pc),a3
 	move.l (a3,d0),d0
 	move.l d7,-(sp) ; preserve the caller's loop counter while caching colours
+	move.w d2,a2 ; x and y difference, freeing D2/D3 for the plane words
+	move.w d3,a3
 ; Quelo: 	if d2 <hs> d3 then					if x diff >= y diff
 	cmp d3,d2
 	blo q_graphics_m68_91
@@ -1683,35 +1864,35 @@ q_graphics_m68_89:
 	tst d4 ; drawing left to right ?
 ; Quelo: 		if <pl> then.s					yes
 	bmi q_graphics_m68_93
-	movem.l (a1),d4/d7 ; cache both plane pairs after selecting direction
+	movem.w (a1),d2/d3/d4/d7 ; cache the plane words after selecting direction
 	q_loop 1
-	native_plot_cached d0,d4,d7,a0,d5
+	native_mask_plot d0,d2,d3,d4,d7,a0,d5
 	ror.l #1,d0 ; rotate mask right
 ; Quelo: 				if <cs> then.s			carry, move to new word
 	bcc q_graphics_m68_95
 	addq.l #2,a0
 q_graphics_m68_95:
-	sub d3,d1 ; trial subtract
+	sub a3,d1 ; trial subtract
 ; Quelo: 				if <cs> then.s			failed
 	bcc q_graphics_m68_97
-	add d2,d1 ; add x difference
+	add a2,d1 ; add x difference
 	lea row_stride(a0),a0 ; move down a line
 q_graphics_m68_97:
 	q_next 1,d6 ; next point
 	bra q_graphics_m68_94
 q_graphics_m68_93:
-	movem.l (a1),d4/d7 ; cache both plane pairs after selecting direction
+	movem.w (a1),d2/d3/d4/d7 ; cache the plane words after selecting direction
 	q_loop 1
-	native_plot_cached d0,d4,d7,a0,d5
+	native_mask_plot d0,d2,d3,d4,d7,a0,d5
 	rol.l #1,d0 ; rotate mask left
 ; Quelo: 				if <cs> then.s			carry, move to new word
 	bcc q_graphics_m68_99
 	subq.l #2,a0
 q_graphics_m68_99:
-	sub d3,d1 ; trial subtract
+	sub a3,d1 ; trial subtract
 ; Quelo: 				if <cs> then.s			failed
 	bcc q_graphics_m68_101
-	add d2,d1 ; add x difference
+	add a2,d1 ; add x difference
 	lea row_stride(a0),a0 ; move down a line
 q_graphics_m68_101:
 	q_next 1,d6 ; next point
@@ -1724,14 +1905,14 @@ q_graphics_m68_91:
 	tst d4 ; drawing left to right ?
 ; Quelo: 		if <pl> then.s					yes
 	bmi q_graphics_m68_103
-	movem.l (a1),d4/d7 ; cache both plane pairs after selecting direction
+	movem.w (a1),d2/d3/d4/d7 ; cache the plane words after selecting direction
 	q_loop 1 ; loop for each pixel
-	native_plot_cached d0,d4,d7,a0,d5
+	native_mask_plot d0,d2,d3,d4,d7,a0,d5
 	lea row_stride(a0),a0 ; move down a line
-	sub d2,d1 ; trial subtract
+	sub a2,d1 ; trial subtract
 ; Quelo: 				if <cs> then.s			failed
 	bcc q_graphics_m68_105
-	add d3,d1 ; add y difference
+	add a3,d1 ; add y difference
 	ror.l #1,d0 ; rotate mask right
 ; Quelo: 					if <cs> then.s		carry, move to new word
 	bcc q_graphics_m68_107
@@ -1741,14 +1922,14 @@ q_graphics_m68_105:
 	q_next 1,d6 ; next pixel
 	bra q_graphics_m68_104
 q_graphics_m68_103:
-	movem.l (a1),d4/d7 ; cache both plane pairs after selecting direction
+	movem.w (a1),d2/d3/d4/d7 ; cache the plane words after selecting direction
 	q_loop 1 ; loop for each pixel
-	native_plot_cached d0,d4,d7,a0,d5
+	native_mask_plot d0,d2,d3,d4,d7,a0,d5
 	lea row_stride(a0),a0 ; move down a line
-	sub d2,d1 ; trial subtract
+	sub a2,d1 ; trial subtract
 ; Quelo: 				if <cs> then.s			failed
 	bcc q_graphics_m68_109
-	add d3,d1 ; add y difference
+	add a3,d1 ; add y difference
 	rol.l #1,d0 ; rotate mask left
 ; Quelo: 					if <cs> then.s		carry, move to new word
 	bcc q_graphics_m68_111
@@ -1780,6 +1961,7 @@ q_graphics_m68_92:
 * Regs: D0-D6, A0 and A2 corrupt.
 * Subr: DOT_TO_ADDR, MASK_PLOT
 
+	cnop 0,4
 	q_subr horiz_line,global
 
 	sub d0,d2 ; calculate width in pixels
@@ -1870,6 +2052,13 @@ q_graphics_m68_117:
 * Regs: D0-D5,A0-A2 corrupt.
 * Subr: DOT_TO_ADDR
 
+vert_word macro
+    move.w \2,d6 ; fetch screen word
+    and.w d0,d6 ; clear the pixel
+    or.w \1,d6 ; colour it
+    move.w d6,\2 ; store screen word
+    endm
+
 	q_subr vert_line
 
     cmp.w d1,d3
@@ -1889,17 +2078,15 @@ q_graphics_m68_117:
     and.w d0,d4
     and.w d0,d5
     not.w d0 ; the pixel mask and all four colours are constant down the column
+    move.l d6,-(sp)
 .row:
-    and.w d0,(a0)
-    or.w d1,(a0)
-    and.w d0,plane1(a0)
-    or.w d2,plane1(a0)
-    and.w d0,plane2(a0)
-    or.w d4,plane2(a0)
-    and.w d0,plane3(a0)
-    or.w d5,plane3(a0)
+    vert_word d1,(a0)
+    vert_word d2,plane1(a0)
+    vert_word d4,plane2(a0)
+    vert_word d5,plane3(a0)
     lea row_stride(a0),a0
     dbra d3,.row
+    move.l (sp)+,d6
     rts
 
 
@@ -1919,6 +2106,7 @@ q_graphics_m68_117:
 * Regs: D0,D5 and A0 corrupt.
 * Subr: ?
 
+	cnop 0,4
 	q_subr mask_plot
 
     native_mask_plot d0,d1,d3,d4,d6,a0,d5
@@ -1978,10 +2166,8 @@ q_graphics_m68_122:
 
 	q_subr blank_screen,global
 
-	lea palette,a0 ; point to start of palette
-	q_loop 1,16 ; set all inks to black
-	clr (a0)+
-	q_next 1
+	lea palette,a0 ; set all inks to black
+	q_clear_longs a0,16*2,d7,d6
 
 	q_ret
 
@@ -2001,6 +2187,7 @@ q_graphics_m68_122:
 * Regs: ?
 * Subr: HORIZ_LINE
 
+	cnop 0,4
 	q_subr solid_polygon,global
 
 	move poly_min_y(a6),d0 ; convert y limits to physical screen
@@ -2172,6 +2359,8 @@ q_graphics_m68_146:
 	cmp bottom_y(a6),d0
 	blt q_graphics_m68_139
 q_graphics_m68_140:
+    tst.w batch_active(a6)
+    bne polygon_batch_collect
 	move top_y(a6),d7 ; fetch start y coordinate
 	q_push.l a5 ; one dither phase per address register
 	move.l colour_ptr(a6),a1
@@ -2190,7 +2379,7 @@ q_graphics_m68_153:
 	blo.s q_solid_screen
 	cmp.w #y_top+y_size,d7
 	bhs.s q_solid_screen
-	add.l view_base,d0
+	add.l shadow_base,d0
 	bra.s q_solid_based
 q_solid_screen:
 	endc
@@ -2216,8 +2405,8 @@ q_graphics_m68_157:
 	add.l d1,a0
 	bsr horiz_line ; draw horizontal line
 	add.l #row_stride,a4 ; relocatable buffers may cross a 64 KB boundary
-	ifne display_lace
-	btst #0,d7 ; hold the phase for two rows, one per field
+	ifne display_tall
+	btst #0,d7 ; hold the phase for the two rows of a logical one
 	beq.s .keep_phase
 	endc
 	exg a1,a5
@@ -2230,6 +2419,160 @@ q_graphics_m68_156:
 
 	q_ret return
 
+
+; A continent has at most twelve clipped triangles. Keep their exact inclusive
+; spans, including disjoint intervals in concave coastlines. All triangles use
+; the same colour; their union can therefore be painted once without changing
+; Bresenham rounding, directed horizon intersections or viewport clipping.
+polygon_span_bytes: equ 2+12*4
+
+; BEGIN/END bracket at most twelve polygons of one colour in the viewport.
+; BEGIN preserves A5; END preserves A5 and clears every touched row count.
+    q_subr begin_polygon_batch,global
+    tst.w batch_ready(a6)
+    bne.s .ready
+    move.w #1,batch_ready(a6)
+    lea polygon_spans,a0
+    move.w #y_size-1,d0
+.clear:
+    clr.w (a0)
+    lea polygon_span_bytes(a0),a0
+    dbra d0,.clear
+.ready:
+    move.w #y_top+y_size,batch_min(a6)
+    move.w #-1,batch_max(a6)
+    move.w #1,batch_active(a6)
+    rts
+
+; Called only after SOLID_POLYGON has generated the original left/right arms.
+polygon_batch_collect:
+    move.w top_y(a6),d0
+    cmp.w batch_min(a6),d0
+    bge.s .min_ready
+    move.w d0,batch_min(a6)
+.min_ready:
+    move.w bottom_y(a6),d7
+    cmp.w batch_max(a6),d7
+    ble.s .max_ready
+    move.w d7,batch_max(a6)
+.max_ready:
+    sub.w d0,d7
+    sub.w #y_top,d0
+    mulu.w #polygon_span_bytes,d0
+    lea polygon_spans,a0
+    adda.l d0,a0
+    lea left_arm,a3
+    lea right_arm,a4
+.row:
+    move.w (a3)+,d0
+    move.w (a4)+,d2
+    cmp.w d2,d0
+    bls.s .ordered
+    exg d0,d2
+.ordered:
+    move.w (a0),d3
+    lea 2(a0),a1
+    moveq #0,d4
+.scan:
+    cmp.w d3,d4
+    beq.s .append
+    move.w 2(a1),d1
+    addq.w #1,d1
+    cmp.w d1,d0
+    bgt.s .skip
+    move.w d2,d1
+    addq.w #1,d1
+    cmp.w (a1),d1
+    blt.s .skip
+    cmp.w (a1),d0
+    ble.s .left_ready
+    move.w (a1),d0
+.left_ready:
+    cmp.w 2(a1),d2
+    bge.s .right_ready
+    move.w 2(a1),d2
+.right_ready:
+    ; Most rows have one connected interval: update it without list removal.
+    cmp.w #1,d3
+    beq.s .store
+    subq.w #1,d3
+    move.w d3,(a0)
+    move.w d3,d1
+    lsl.w #2,d1
+    move.l 2(a0,d1.w),(a1)
+    lea 2(a0),a1
+    moveq #0,d4
+    bra.s .scan
+.skip:
+    addq.l #4,a1
+    addq.w #1,d4
+    bra.s .scan
+.append:
+    addq.w #1,d3
+    move.w d3,(a0)
+.store:
+    move.w d0,(a1)
+    move.w d2,2(a1)
+    lea polygon_span_bytes(a0),a0
+    dbra d7,.row
+    rts
+
+    q_subr end_polygon_batch,global
+    clr.w batch_active(a6)
+    move.w batch_min(a6),d7
+    cmp.w batch_max(a6),d7
+    bgt .done
+    move.l a5,-(sp)
+    move.w d7,d0
+    sub.w #y_top,d0
+    mulu.w #polygon_span_bytes,d0
+    lea polygon_spans,a3
+    adda.l d0,a3
+    move.w d7,d0
+    mulu.w #row_stride,d0
+    ifne shadow_ok
+    tst.w shadow_live
+    beq.s .screen
+    add.l shadow_base,d0 ; batches contain only viewport-clipped triangles
+    bra.s .based
+.screen:
+    endc
+    add.l scr_base(a6),d0
+    ifne shadow_ok
+.based:
+    endc
+    move.l d0,a4
+.row:
+    lea polygon_span_bytes(a3),a5
+    move.w (a3)+,batch_remaining(a6)
+    beq.s .next_row
+    clr.w -2(a3) ; recycle touched rows for the next continent
+.span:
+    move.w (a3)+,d0
+    move.w (a3)+,d2
+    move.w d0,d1
+    lsr.w #3,d1
+    and.w #$7ffe,d1
+    ext.l d1
+    move.l a4,a0
+    adda.l d1,a0
+    move.l colour_ptr(a6),a1
+    btst #dither_bit,d7
+    beq.s .colour_ready
+    addq.l #8,a1
+.colour_ready:
+    bsr horiz_line
+    subq.w #1,batch_remaining(a6)
+    bne.s .span
+.next_row:
+    move.l a5,a3
+    adda.l #row_stride,a4
+    addq.w #1,d7
+    cmp.w batch_max(a6),d7
+    ble.s .row
+    move.l (sp)+,a5
+.done:
+    rts
 
 * ********************************************************
 * **													**
@@ -2245,6 +2588,7 @@ q_graphics_m68_156:
 
 * Regs: ?
 * Subr: ?
+
 
 	q_subr c_solid_polygon,global
 
@@ -2271,6 +2615,8 @@ q_graphics_m68_161:
 q_graphics_m68_162:
 	move d0,which_list(a6)
 	movem.l (sp)+,d7/a0 ; restore counter/data pointer
+	tst.b clip_panel(a6) ; bit 7 means the output workspace filled up
+	q_ret mi ; discard the incomplete polygon, never overwrite another list
 	tst.l d5 ; polygon totally clipped ?
 	q_ret mi ; yes, return
 	bra q_graphics_m68_160
@@ -2417,6 +2763,14 @@ q_graphics_m68_171:
 
 	q_subr add_vertex
 
+	move.l a0,d6 ; keep every clipping pass inside its output list
+	sub.l a6,d6
+	sub.w which_list(a6),d6
+	cmp.w #node_len*max_vert,d6
+	blo.s .room
+	bset #7,clip_panel(a6)
+	rts
+.room:
 	move.b d2,nflags(a0) ; store vertex flags
 	movem d0/d1,scr_x(a0) ; store intersection point
 	tst.l d5 ; first vertex ?
@@ -2460,18 +2814,52 @@ q_graphics_m68_177:
 * Regs: ?
 * Subr: ?
 
+; Interpolate the other coordinate at a clipping boundary. Projected endpoints
+; are signed words, but their difference can be 65535: signed-word SUB/DIVS
+; could wrap, leaving a polygon outside the viewport and overrunning its arms.
+; D0/D2 are the other endpoints, D1/D3 the clipped axis, D7 its boundary.
+; Both axis distances are magnitudes; their ratio is in 0..1 for a crossing.
+; Unsigned 16x16 multiplication fits 32 bits and DIVU's quotient fits a word.
+; D1-D3 are preserved; D0 returns the interpolated word, D6-D7 are scratch.
+	q_subr clip_interpolate
+
+	movem.l d1-d3,-(sp)
+	ext.l d0
+	ext.l d1
+	ext.l d2
+	ext.l d3
+	ext.l d7
+	sub.l d0,d2
+	sub.l d1,d3
+	beq.s .done ; a parallel edge has no crossing to interpolate
+	bpl.s .axis_positive
+	neg.l d3
+.axis_positive:
+	sub.l d1,d7
+	bpl.s .distance_positive
+	neg.l d7
+.distance_positive:
+	move.l d2,d6
+	bpl.s .delta_positive
+	neg.l d6
+.delta_positive:
+	mulu.w d7,d6
+	divu.w d3,d6
+	tst.l d2
+	bpl.s .add
+	neg.w d6
+.add:
+	add.w d6,d0
+.done:
+	movem.l (sp)+,d1-d3
+	rts
+
+
 	q_subr intersect_top
 
-	move d2,d6 ; (x2-x1)
-	sub d0,d6
-	move #y_max,d7 ; (y_max-y1)
-	sub d1,d7
-	muls d7,d6 ; multiply
-	move d3,d7 ; (y2-y1)
-	sub d1,d7
-	divs d7,d6 ; divide
-	add d6,d0 ; +x1
-	move #y_max,d1 ; y1 =
+	move #y_max,d7
+	bsr clip_interpolate
+	move #y_max,d1
 
 	q_ret return
 
@@ -2493,16 +2881,9 @@ q_graphics_m68_177:
 
 	q_subr intersect_bottom
 
-	move d2,d6 ; (x2-x1)
-	sub d0,d6
-	move #y_min,d7 ; (y_min-y1)
-	sub d1,d7
-	muls d7,d6 ; multiply
-	move d3,d7 ; (y2-y1)
-	sub d1,d7
-	divs d7,d6 ; divide
-	add d6,d0 ; +x1
-	move #y_min,d1 ; y1 = y_min
+	move #y_min,d7
+	bsr clip_interpolate
+	move #y_min,d1
 
 	q_ret return
 
@@ -2524,16 +2905,13 @@ q_graphics_m68_177:
 
 	q_subr intersect_right
 
-	move d3,d6 ; (y2-y1)
-	sub d1,d6
-	move #x_max,d7 ; (x_max-x1)
-	sub d0,d7
-	muls d7,d6 ; multiply
-	move d2,d7 ; (x2-x1)
-	sub d0,d7
-	divs d7,d6 ; divide
-	add d6,d1 ; +y1
-	move #x_max,d0 ; x1 = x_max
+	exg d0,d1
+	exg d2,d3
+	move #x_max,d7
+	bsr clip_interpolate
+	exg d0,d1
+	exg d2,d3
+	move #x_max,d0
 
 	q_ret return
 
@@ -2555,16 +2933,13 @@ q_graphics_m68_177:
 
 	q_subr intersect_left
 
-	move d3,d6 ; (y2-y1)
-	sub d1,d6
-	move #x_min,d7 ; (x_min-x1)
-	sub d0,d7
-	muls d7,d6 ; multiply
-	move d2,d7 ; (x2-x1)
-	sub d0,d7
-	divs d7,d6 ; divide
-	add d6,d1 ; +y1
-	move #x_min,d0 ; x1 = x_min
+	exg d0,d1
+	exg d2,d3
+	move #x_min,d7
+	bsr clip_interpolate
+	exg d0,d1
+	exg d2,d3
+	move #x_min,d0
 
 	q_ret return
 
@@ -2632,7 +3007,7 @@ q_graphics_m68_177:
 .next:
     cmpa.l a2,a1
     blo .packet
-    ifne display_lace
+    ifne display_tall
     bsr double_rows          ; A4 = decoded asset, widened only
     endc
     movem.l (sp)+,a3/a4
@@ -2657,7 +3032,7 @@ q_graphics_m68_177:
 
 	q_subr double_rows
 
-    ifne display_lace
+    ifne display_tall
     move.l a4,a0
     add.l #art_rows*row_stride,a0      ; past the last source row
     move.l a4,a1
@@ -2787,6 +3162,7 @@ edge_masks:
 
 * List of bits and intersection routines for clipping.
 
+
 ; Byte offset of each physical screen row, so DOT_TO_ADDR needs no multiply.
 row_offset:
 dot_row: set 0
@@ -2806,3 +3182,6 @@ clip_list:
 	dc.w off_top
 	dc.l intersect_top
 
+
+    section workspace,bss
+polygon_spans: ds.b polygon_span_bytes*y_size

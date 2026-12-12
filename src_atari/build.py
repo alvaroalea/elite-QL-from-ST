@@ -108,13 +108,11 @@ def main():
                         help='noprotect=yes|no (default: no); commander=max|default '
                              '(default: default, max starts with 1,000,000 Cr); '
                              'laser=dualbeam|singlebeam (default: dualbeam); '
-                             'aifiresound=yes|no (default: no); '
                              'scannerlogo=yes|no (default: yes); '
                              'altgfx=yes|no (default: no); '
                              'outputname=NAME (default: ELITE)')
     args = parser.parse_intermixed_args()
     noprotect, commander, laser = False, 'default', 'dualbeam'
-    aifiresound = False
     scannerlogo = True
     altgfx = False
     outputname = 'ELITE'
@@ -125,8 +123,6 @@ def main():
             commander = option.split('=', 1)[1]
         elif option in ('laser=dualbeam', 'laser=singlebeam'):
             laser = option.split('=', 1)[1]
-        elif option in ('aifiresound=yes', 'aifiresound=no'):
-            aifiresound = option == 'aifiresound=yes'
         elif option in ('scannerlogo=yes', 'scannerlogo=no'):
             scannerlogo = option == 'scannerlogo=yes'
         elif option in ('altgfx=yes', 'altgfx=no'):
@@ -136,7 +132,7 @@ def main():
         else:
             parser.error(f'Unknown build option: {option}; expected noprotect=yes|no '
                          'or commander=max|default or laser=dualbeam|singlebeam '
-                         'or aifiresound=yes|no or scannerlogo=yes|no or altgfx=yes|no '
+                         'or scannerlogo=yes|no or altgfx=yes|no '
                          'or outputname=NAME')
     try:
         validate_outputname(outputname)
@@ -156,7 +152,7 @@ def main():
     def assemble(name, fmt='vobj', output=None, extra=(), extension='.m68'):
         output = output or BUILD / (name + '.o')
         run([args.vasm, *FLAGS, f'-Dnoprotect={int(noprotect)}',
-             f'-Dcommander_max={int(commander == "max")}', f'-Daifiresound={int(aifiresound)}',
+             f'-Dcommander_max={int(commander == "max")}',
              f'-Dscannerlogo={int(scannerlogo)}',
              f'-Dlaser_singlebeam={int(laser == "singlebeam")}', '-F' + fmt, *extra,
              '-I' + str(BUILD), '-I' + str(ROOT / 'asm'), '-I' + str(ROOT / 'assets'),
@@ -170,7 +166,6 @@ def main():
     print(f'Assembling {len(modules)} game modules for MC68000...')
     print('Novella question: ' + ('disabled' if noprotect else 'enabled'))
     print('Player laser style: ' + laser)
-    print('AI laser firing sound: ' + ('enabled' if aifiresound else 'disabled'))
     print('Scanner ELITE logo: ' + ('shown' if scannerlogo else 'hidden'))
     print('Default commander: ' + ('1,000,000 Cr, Deadly' if commander == 'max' else '100 Cr, Harmless'))
     for name in modules + ['workspace']:
@@ -198,7 +193,15 @@ def main():
     check(syms['textscr'] == ORIGIN + len(image), 'Workspace overlaps the program')
     check(syms['other_screen'] % 32768 == 0, 'Second screen must be aligned to 32 KB')
     check(syms['vars'] + syms['var_size'] == syms['ram_end'], 'Invalid variable area')
-    check(syms['ram_end'] <= 0x78000, 'Game overlaps the default 512 KB ST screen')
+    check(syms['ship_graphics_begin'] == syms['cockpit_end'] and
+          syms['ship_graphics_end'] == syms['vars'],
+          'Generated ship images overlap another workspace region')
+    for cache_start, cache_end, cache_size in (('ship_yard_atlas', 'ship_yard_end', 13*1644),
+                                               ('ship_status_image', 'ship_status_end', 4084),
+                                               ('ship_planet_image', 'ship_planet_end', 904)):
+        check(syms[cache_end]-syms[cache_start] == cache_size,
+              'Invalid generated ship image capacity: ' + cache_start)
+    check(syms['ram_end'] <= 0xf8000, 'Game overlaps the default 1 MB ST screen')
     check(image[syms['initialise']-ORIGIN:syms['initialise']-ORIGIN+6] ==
           b'\x4d\xf9' + syms['vars'].to_bytes(4, 'big'), 'Incorrect workspace relocation')
     for name, size in syms.items():
@@ -271,9 +274,21 @@ def main():
                   'TEXTURE.PC1': syms['obj_data']-syms['texture'],
                   'OBJECTS.IMG': syms['logo']-syms['obj_data'],
                   'LOGO.PC1': syms['cockpit']-syms['logo'],
-                  'COCKPIT.PC1': syms['vars']-syms['cockpit']}
+                  'COCKPIT.PC1': syms['cockpit_end']-syms['cockpit']}
     for name, capacity in capacities.items():
         check((game / name).stat().st_size <= capacity, f'{name} exceeds its reserved buffer')
+
+    # Null offsets retain unused IDs without storing or expanding their artwork.
+    bank = (game / 'BITMAPS.IMG').read_bytes()
+    entries = struct.unpack_from('>I', bank)[0] // 4
+    table = struct.unpack_from('>'+str(entries)+'I', bank)
+    offsets = sorted(set(table)-{0})
+    check(entries == 125 and len(offsets) == 124 and table[54] == 0,
+          'Bitmap table must retain 125 IDs and omit only the PNG Cobra')
+    columns = sum(width*depth for width, depth in
+                  (struct.unpack_from('>HH', bank, offset) for offset in offsets))
+    check(entries*4 + len(offsets)*4 + columns*10 <= syms['texture']-syms['bitmaps'],
+          'Expanded BITMAPS.IMG exceeds its reserved buffer')
 
     names = (*ASSET_NAMES, 'ELITE.IMG', 'LOADER.IMG', 'ELITE.TOS', 'OBJECTS.IMG', 'ELITECHR.IMG')
     files = [game / name for name in names]
@@ -284,7 +299,7 @@ def main():
     report = {
         'cpu': 'MC68000', 'game_modules': len(modules), 'checksum': f'{checksum:04X}',
         'png_graphics': graphics,
-        'build_options': {'noprotect': noprotect, 'commander': commander, 'laser': laser, 'aifiresound': aifiresound, 'scannerlogo': scannerlogo, 'altgfx': altgfx, 'outputname': outputname},
+        'build_options': {'noprotect': noprotect, 'commander': commander, 'laser': laser, 'scannerlogo': scannerlogo, 'altgfx': altgfx, 'outputname': outputname},
         'output_paths': {'directory': str(game), 'disk': str(disk)},
         'entry': f'{ORIGIN:08X}', 'loader_entry': f'{LOADER_ORIGIN:08X}',
         'other_screen': f'{syms["other_screen"]:08X}', 'vars': f'{syms["vars"]:08X}',

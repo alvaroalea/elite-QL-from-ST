@@ -84,6 +84,59 @@ class GraphicsTests(unittest.TestCase):
         for name, digest in reference['outputs'].items():
             self.assertEqual(hashlib.sha256((self.root/'assets'/name).read_bytes()).hexdigest(), digest, name)
 
+    def test_ship_pngs_are_unused_and_stale_exports_are_removed(self):
+        compile_assets(self.root)
+        expected = {p.name:p.read_bytes() for p in (self.root/'assets').iterdir()}
+        self.assertNotIn('SHIPSPRITES.IMG', expected)
+        for name in ('ships.png', 'shipsplanetinfo.png', 'shipyards.png', 'ship-atlases.json'):
+            (self.root/'gfx'/name).unlink(missing_ok=True)
+        for name in ('SHIPSPRITES.IMG', 'SHIPSPRITES_SCALED.IMG', 'SHIPS_PACKED.IMG'):
+            (self.root/'assets'/name).write_bytes(b'obsolete')
+        compile_assets(self.root)
+        self.assertEqual({p.name:p.read_bytes() for p in (self.root/'assets').iterdir()}, expected)
+        shutil.copytree(self.root/'gfx', self.root/'gfx_alt')
+        compile_assets(self.root, altgfx=True)
+        self.assertEqual({p.name:p.read_bytes() for p in (self.root/'assets').iterdir()}, expected)
+
+    def test_unused_panel_cobra_is_absent_without_renumbering_other_bitmaps(self):
+        compile_assets(self.root)
+        bank = (self.root/'assets/BITMAPS.IMG').read_bytes()
+        self.assertEqual(len(bank), 109548)
+        table = struct.unpack_from('>125I', bank)
+        self.assertEqual([i for i, offset in enumerate(table) if not offset], [54])
+        active = [e for e in self.layout['bitmaps'] if e.get('export', True)]
+        self.assertEqual(len(active), 124)
+        sheets = {name: read_png(self.root/'gfx'/f'{name}.png', size)
+                  for name, size in self.layout['sheets'].items()}
+        end = 125*4
+        for entry in sorted(active, key=lambda e: e['offset']):
+            self.assertEqual(entry['offset'], end)
+            self.assertEqual(table[entry['id']], end)
+            x, y, width, height = entry['rect']
+            self.assertEqual(struct.unpack_from('>HH', bank, end), (width//16, height))
+            end += 4
+            pixels = planar_decode(bank[end:end+width*height//2], width, height)
+            stride = self.layout['sheets'][entry['sheet']][0]
+            expected = [sheets[entry['sheet']][row*stride+col]
+                        for row in range(y, y+height) for col in range(x, x+width)]
+            self.assertEqual(pixels, expected, entry['name'])
+            end += width*height//2
+        self.assertEqual(end, len(bank))
+        # Changing every retained Cobra pixel must have no effect on any export.
+        expected_outputs = {p.name:p.read_bytes() for p in (self.root/'assets').iterdir()}
+        cobra = self.layout['bitmaps'][54]
+        self.assertEqual(cobra['name'], 'bit_cobra')
+        self.assertFalse(cobra['export'])
+        path = self.root/'gfx/panels.png'
+        with self.Image.open(path) as original:
+            image = original.convert('RGB')
+        x, y, width, height = cobra['rect']
+        image.paste((255, 0, 0), (x, y, x+width, y+height))
+        image.save(path)
+        compile_assets(self.root)
+        self.assertEqual({p.name:p.read_bytes() for p in (self.root/'assets').iterdir()},
+                         expected_outputs)
+
     def test_edited_screens_roundtrip_including_broken_runs(self):
         for name in ('cockpit', 'textscr'):
             self.edit(name, 1, 0)

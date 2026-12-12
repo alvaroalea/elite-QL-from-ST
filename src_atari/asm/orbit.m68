@@ -17,6 +17,7 @@
 
 	include "macros.m68"
 
+	xref init_planet_surface,turn_planet_surface
 	xref rand,create_object,copy_object,fix_unit,magnitude_table
 	xref clear_objects,alloc_object,random,calc_distance,set_planet_colour
 
@@ -112,6 +113,8 @@ q_orbit_m68_2:
 	move #planet_rad,obj_rad(a4)
 	jsr create_object ; create the object
 	jsr set_planet_colour ; cache the current system's texture colour
+	jsr init_planet_surface ; regenerate the same complete globe from its seed
+	jsr turn_planet_surface ; arrival longitude simulates rotation while away
 
 ; Create the space station.
 
@@ -200,6 +203,11 @@ q_orbit_m68_12:
 	move #planet_rad,obj_rad(a4)
 	jsr create_object ; create the object
 	jsr set_planet_colour ; cache the current system's texture colour
+	jsr init_planet_surface ; regenerate the same complete globe from its seed
+	btst #f_planets,user+1(a6)
+	beq.s .launch_orientation_ready
+	jsr turn_planet_surface ; simulate rotation during the station visit
+.launch_orientation_ready:
 
 ; Create the space station.
 
@@ -569,11 +577,12 @@ q_orbit_m68_28:
 	bsr random_direction
 	jsr create_object ; create the object
 	move (sp)+,cargo_type(a4) ; set cargo type
+	move.l radio_instance(a5),loot_origin(a4) ; exact destroyed hull lifetime
 	cmp #barrel,type(a4) ; leave mined asteroid fragments at their model speed
 	bne.s release_cargo_speed_ready
 	jsr random
-	and #3,d0
-	addq #3,d0 ; each dropped canister drifts at 3..6 units per step
+	and #1,d0
+	addq #1,d0 ; each dropped canister drifts at 1..2 units per step
 	move d0,velocity(a4)
 	move d0,vel_max(a4) ; cruise logic must retain this individual speed
 release_cargo_speed_ready:

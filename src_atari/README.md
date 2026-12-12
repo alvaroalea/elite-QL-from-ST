@@ -20,8 +20,43 @@ all other PNGs use the UI base palette, including in `gfx_alt/`. UI indices 6,
 `#DB0000` and `#FF0000`. Both use cyan `#00FFFF` for transparent index 0 and
 black `#000000` for opaque index 13. RGB, RGBA and reordered indexed PNGs are
 supported, and game pixel indices and hardware palettes stay unchanged. See the
-[PNG editing guide](../docs/2026-09-19-editable-png-graphics.md) for the complete
+[PNG editing guide](../game-docs/2026-09-19-editable-png-graphics.md) for the complete
 palette, alpha handling, sheet layouts and verification commands.
+
+## Shared ship systems
+
+Player and AI versions of purchasable hulls share resistance, front/aft shields,
+energy banks, recharge, maximum speed, roll/pitch limits and missile capacity.
+AI ships currently carry no Energy Unit. Laser aim and distance accuracy retain
+their existing rules; accepted hits use the player's damage for the same laser
+class, and all guided missiles use 60 base damage. See
+[shared ship systems](../game-docs/2026-10-01-ai-ship-systems.md) for derived AI-only
+statistics, charging intervals and the exact hit calculation.
+
+## Player ship images
+
+This tree's `asm/shipgfx.m68` renders pictures from its existing flight models.
+It creates all 13 Shipyards tiles once at startup (64 x 41 pixels each, nose up).
+Status and the laser mount dialog share one 128 x 51 rear/above view of the
+current hull; Planet Data keeps one 32 x 45 overhead view with the nose right.
+New game, commander load and successful hull purchase regenerate only those
+two current-ship images.
+
+The linker reserves the cache between the bounded cockpit input buffer and
+game variables. It cannot be reused by the asset loader, screens, cursor backups
+or drawing workspaces. The renderer uses the UI palette without flashing ship
+colours or added outlines.
+
+The former ship PNG atlases and metadata are reference-only backups in
+[`resources/gfx_assets`](../resources/gfx_assets). They are not read from `gfx/`
+or `gfx_alt/`, embedded in the executable or exported as ship bitmap files.
+See [runtime ship images](../game-docs/2026-09-24-runtime-ship-images.md) for memory
+sizes and verification, and [Shipyards](../game-docs/2026-09-24-player-shipyards.md)
+for purchasing rules and hull statistics.
+
+The original 128 x 51 Cobra cell in `panels.png` is also excluded from export.
+Its reserved bitmap ID stays in the table with a null pointer. Removing its
+payload saves 3,268 bytes on disk and 4,084 bytes of reserved bitmap RAM.
 
 ## RCS sound
 
@@ -55,7 +90,7 @@ also stop RCS immediately and discard pending steering audio before drawing.
 | Path | Purpose |
 | --- | --- |
 | `src_atari/asm/` | 39 converted game modules, macros, definitions, loader, font, and ship data |
-| `src_atari/assets/` | Game bitmaps, loading artwork, images, and trigonometric tables |
+| `src_atari/assets/` | Game bitmaps, loading artwork, fonts, missile sprites and planet colour data |
 | `src_atari/modules.txt` | Game module order from the original `ELITE.LNK` |
 | `src_atari/elite.ld` | Reference memory layout and linker symbols for runtime relocation |
 | `src_atari/build.py` | Assembly, linking, verification, and floppy image creation |
@@ -88,6 +123,12 @@ Edit files in `src_atari/asm`. `boot.s` and `workspace.m68` are new sources for 
 
 `commander=max` gives the default Jameson commander **1,000,000 Cr** and the **Deadly** rating when starting or resetting a game. His score starts at the Deadly threshold (`$A0000`). `commander=default` keeps the original **100 Cr**, **Harmless** rating and zero score, and is the Python build default. Saved commanders retain their saved balances, scores and ratings.
 
+New games and **Default Jameson** start in an **Adder**, docked at Lave in
+galaxy 1. The ship starts with a full 6.0 LY fuel tank, one missile, the front
+pulse laser and registration JS-042. Other starting data is unchanged.
+Loading a saved commander retains its saved hull; legacy saves without a hull
+extension still use the Cobra Mk III.
+
 `laser=dualbeam` is the default player laser style: two filled beams from the bottom left and right converge on the jittering crosshair tip. `laser=singlebeam` selects one narrow filled beam from the bottom centre. Both styles use the existing palette: Pulse is red, Beam orange, Military white, and Mining the same magenta as the instrument bars. They keep the same cosmetic jitter, fixed-axis targeting, damage and timing. These style options do not affect AI beams or their distance-dependent random miss chance.
 
 ```powershell
@@ -95,12 +136,7 @@ Edit files in `src_atari/asm`. `boot.s` and `workspace.m68` are new sources for 
 .\build_atari.bat laser=singlebeam
 ```
 
-`aifiresound=no` is the build default and disables AI laser firing sounds. `aifiresound=yes` enables them, subject to the game's existing Effects setting. This option controls AI laser shot sounds only; hit/impact sounds, player weapons, missile alerts and other effects keep their existing handling.
-
-```powershell
-.\build_atari.bat aifiresound=no
-.\build_atari.bat aifiresound=yes
-```
+AI laser fire is silent. Impact sounds, player weapons, missile alerts and other effects retain their existing handling.
 
 `scannerlogo=yes` (default) shows the ELITE caption below the scanner. Use `scannerlogo=no` to hide the caption on both cockpit buffers. The scanner, instruments and other game logos are unaffected. This is a build-time setting.
 
@@ -108,7 +144,7 @@ Edit files in `src_atari/asm`. `boot.s` and `workspace.m68` are new sources for 
 .\build_atari.bat scannerlogo=no
 ```
 
-The root `build_atari.bat` currently supplies `noprotect=yes commander=max laser=singlebeam aifiresound=no scannerlogo=yes`. Arguments passed on the command line override these defaults; the last occurrence of each option wins independently. Use `build_atari.bat commander=default` to build with the original starting balance.
+The root `build_atari.bat` currently supplies `noprotect=yes commander=max laser=singlebeam scannerlogo=yes`. Arguments passed on the command line override these defaults; the last occurrence of each option wins independently. Use `build_atari.bat commander=default` to build with the original starting balance.
 
 The build uses the bundled `tools/vasmm68k_mot.exe` and `tools/vlink.exe` in the project root. It assembles all game modules from source, without using `src_orig` or old `.LTX` objects. It writes the game files to `output_atari/ELITE` and the floppy image to `output_atari/ELITE.ST`. Both assembler and linker run from `src_atari/build` with explicit output paths to prevent `a.out` from appearing in the root.
 
@@ -129,19 +165,51 @@ The link map is in `src_atari/build/elite.map`; verification results and output 
 
 ## Animation timing
 
-The ship parade, animated ELITE lettering, launch, docking, death and both hyperspace animations use the same three-VBL frame limit as the main game (at most 16.67 updates/s at PAL 50 Hz). The wait counts time already spent drawing; a frame that has taken three or more VBLs receives no additional limiter delay. Both hyperspace types use a five-second PAL timer (250 VBLs), followed by the final circle passing through the view. The timer is independent of the Effects setting on both platforms.
+The ship parade, animated ELITE lettering, launch, docking, death and both hyperspace animations use the same three-VBL frame limit as the main game (at most 16.67 updates/s at PAL 50 Hz). The wait counts time already spent drawing; a frame that has taken three or more VBLs receives no additional limiter delay. On Atari ST, both hyperspace types use a three-second timer (150 VBLs at PAL 50 Hz or 180 VBLs at NTSC 60 Hz) to suit the longer PSG hyperspace sound, followed by the final circle passing through the view. Amiga retains its two-second timer. The timer is independent of the Effects setting on both platforms.
 
 ## Flight controls
+
+Holding both opposing roll directions (`<` and `>`) or pitch directions
+(`S` and `X`) centres that axis immediately, regardless of press order or the
+auto-centre setting. Arrow keys and combined keyboard/joystick input behave the
+same way. Releasing one direction resumes steering with the remaining input.
+
+`I` requests object identification. A small hollow green square at the centre of
+the sight remains visible until an object is identified or the request is
+cancelled. It also appears in views without a fitted laser. `U` cancels pending
+identification and unarms any armed or locked missile, without using a missile.
+While a missile is armed and waiting for a target, the same square appears
+light grey. It disappears when a target locks. Pending identification takes
+priority and keeps the square green.
 
 `A`, left `Shift` and right `Shift` fire the player laser on Atari ST, with either mouse or joystick selected. Holding multiple fire keys does not increase the firing rate, and releasing one continues firing while another remains held. The Shift keys provide additional bindings to try with two simultaneous steering keys on the original keyboard.
 
 Alternate retains its original hyperspace shortcut and does not fire the laser.
 
+`N` toggles the in-flight compass between automatic planet/station guidance and
+the star, displaying `NavLock Planet/Station` or `NavLock Star`. Planet/station
+is the default after every station launch, hyperspace or galactic jump, new game,
+and commander load. The mode is not saved. Station-zone detection and the `S`
+indicator keep their normal behaviour in both modes. During a Jettison
+confirmation, `N` still cancels the request without changing the compass.
+
+## Special Cargo
+
+Click the blue **Buy** heading to switch between ordinary commodities and **Special Cargo**. Click a destination to pay its entry fee and accept one delivery contract; reopening Special shows its destination and current reward. Status also displays the active delivery below Cash. Special Cargo takes no hold space.
+
+Docking at the destination pays the reward once and displays **Cargo Delivered** for approximately 6 seconds at 50 Hz or 5 seconds at 60 Hz before the normal Status or mission screen. A navigation key or bottom-menu click can dismiss it earlier. Docking elsewhere halves the value; a completed galactic jump cancels it. Contracts persist in saved commanders. Press **W** on either navigation chart, docked or in flight, to select the delivery destination. Without a contract, W displays **Docked!** at a station or beeps in flight, without waiting. Outside the charts W only beeps. Press **V** for the version/credits scroll in the 3D cockpit; on UI pages V only beeps. See [Special Cargo rules and validation](../game-docs/2026-10-03-special-cargo.md).
+
 ## Jettison cargo
 
 In flight, double-click an Inventory item and confirm with `Y` or the YES button to eject up to 1 t, or the entire remainder when less is held. `N`, NO or `Esc` cancels. Tonne, kilogram and gram commodities qualify, including Alien Items and Medical Supplies; mission cargo remains excluded. A full object bubble rejects the request without losing cargo. Ejected canisters retain their original commodity and exact mass in grams when scooped. Success and failure use existing sounds. Dumping in the station protection zone adds 15 legal-status points except under Anarchy. See [JETTISON.md](JETTISON.md) for restrictions and validation.
 
-## Missile range
+## Missile guidance and range
+
+Player and NPC guided missiles maintain their model's maximum speed (42 world
+units per flight update) while turning. They no longer use ship-style braking
+down to speed 6 when off course. Steering limits and course checks retain their
+existing behaviour. This applies to player-to-AI, AI-to-player and AI-to-AI
+missiles. See [the guidance checks](../game-docs/2026-10-04-missile-guidance.md).
 
 Player and NPC missiles disappear beyond 24,576 world units from the player,
 regardless of scanner zoom. At exactly that distance they remain active.
@@ -186,8 +254,8 @@ The pirates are rolled from Krait, Gecko, Moray Star Boat, Adder, Mamba, Asp
 MkII and Sidewinder, and the traders from Cobra MkIII, Python, Anaconda and
 Cobra MK1. Neither table holds the Thargoid, which a group names where it wants
 one, and the pirates leave out the Boa and the Wolf: these are the small and
-medium raiders. The original "Condition RED!" ambush is untouched and keeps its
-own wider table, Thargoid included.
+medium raiders. Ordinary ambushes keep their own wider table, Thargoid included,
+and spawn without an introductory flight message.
 
 A group's leader uses a nominal radius of 16384 to 22527 units, in the half
 of space the player is facing. A 2048-unit reserve below the scanner boundary
@@ -205,7 +273,7 @@ Every mission spawn keeps the old path: the Constrictor, the Cougar and both
 Thargoid missions are checked before the substitution is even rolled. Witch
 space and station launches retain their separate spawn paths. Timed waves keep
 their station-zone and pirate-count gates; torus keeps its original eligibility
-checks. See [normal-flight and torus routing](../docs/2026-09-21-random-encounter-torus-routing.md).
+checks. See [normal-flight and torus routing](../game-docs/2026-09-21-random-encounter-torus-routing.md).
 
 ## Faction AI targeting
 
@@ -248,7 +316,7 @@ while the record stays unchanged. A successful check adds the player to the
 normal enemy candidates, so a closer pirate or alien still takes priority.
 Already angry ships continue their pursuit. Station-launched Vipers keep their
 existing arrest or alien-response behaviour and do not run patrol inspections.
-See [patrol police-record checks](../docs/2026-09-20-patrol-police-record-checks.md).
+See [patrol police-record checks](../game-docs/2026-09-20-patrol-police-record-checks.md).
 
 A hunter flies the same attack run at a ship as it flies at the player: it
 steers at whatever its target is, closes, peels off, runs off and turns back.
@@ -275,8 +343,8 @@ fighting him does not fire one at him because a third ship shot it. A missile
 destroys the ship it reaches, which is what the player's missiles have always
 done, so a well-armed pirate is dangerous to traders that cannot answer.
 
-The energy bomb remains player equipment. Damage between two ships uses a fixed
-fixed strength instead of the player's combat rating, which has no meaning in a
+Damage between two ships uses a fixed
+strength instead of the player's combat rating, which has no meaning in a
 fight he is not part of. It is deliberately lighter than his own: a hit lands
 somewhere in 2 to 12 and averages six, against the nine an average-rated
 commander takes, so two ships take a while over each other and the fight is
@@ -292,18 +360,12 @@ Under his own lasers a Thargoid behaves exactly as it always has. However a
 Thargoid dies -- his laser, his missile, another ship's fire or a collision --
 its Thargons go dormant, scatter and drift out of range, returning their
 slots. See
-[../docs/2026-09-17-thargon-dormancy-on-mother-death.md](../docs/2026-09-17-thargon-dormancy-on-mother-death.md).
+[../game-docs/2026-09-17-thargon-dormancy-on-mother-death.md](../game-docs/2026-09-17-thargon-dormancy-on-mother-death.md).
 
 An NPC kill awards the player no score, rating, bounty or police-record change,
 but cargo canisters still drop, so waiting for two ships to fight can pay. It is
 also silent, so a distant fight does not announce itself. Ships destroyed by the
-player's laser, missile or collision play the normal explosion sound. A successful
-energy bomb plays its dedicated rising-and-fading noise effect once, suppressing
-the individual ship explosion sounds. Two light-blue electrical arcs change on
-every rendered flight frame for the effect's 107 VBL ticks. They stay inside the
-viewport and clear with each buffer; Effects OFF mutes the sound but retains the
-visual blast. Their private random state does not affect gameplay. Failed
-activation keeps the existing beep and does not consume the bomb.
+player's laser, missile or collision play the normal explosion sound.
 
 An enemy beam is drawn from its gun to its actual target, with a small random
 offset when the shot misses; beams aimed at the
@@ -332,7 +394,7 @@ The starfield uses a native adaptation of the BBC/C64 Elite depth and recycling 
 
 A separate sparse white sky sits behind every flight object and the existing dark grey starfield. Its fixed one-pixel stars remain consistent across all views and move only with rotation. **Game Options / Stars: ON/OFF** controls this white sky (default ON). OFF skips its rendering and rotation updates and restores the moving starfield to yellow. Switching back ON restarts the sky orientation and returns the moving starfield to dark grey. The preference is saved with the commander. Startup and default Jameson use ON; older commanders also load with ON. The 256-byte save format remains compatible between Atari and Amiga. A spatial tree skips unseen regions, and straight flight reuses cached screen positions; see [STARFIELD.md](STARFIELD.md#distant-white-sky) for implementation and validation details.
 
-Player and AI lasers use instant-hit beams. Player Beam and Military lasers now have distinct continuous firing sounds with short attack and release ramps; Pulse and Mining retain their original firing effects. Player colours depend on the weapon: Pulse red, Beam orange, Military white, and Mining instrument-bar magenta. AI beam colours follow player rating: Harmless through Poor is red, Average through Competent orange, and Dangerous through Elite white; Constrictor beams are always white; Thargoid and Thargon (Tharglet) beams are always light blue. Player damage per hit is unchanged; successful AI hits multiply the original base damage by a random 2 or 3, equally weighted, against both the player and other AI ships. Player beam jitter is cosmetic: targeting stays at the crosshair centre. AI beams originate at each model's `gun_node`, with centred bow muzzles for Sidewinder, Gecko, Adder and Moray; even correctly aimed shots can miss, with a linearly interpolated chance of 10% at 1,000 units or less, 20% at 3,000, 30% at 5,000 and 50% at 7,000, preserving the beam and optional firing sound without causing damage. See [LASERS.md](LASERS.md) for weapon timing, targeting and runtime validation.
+Player and AI lasers use instant-hit beams. Player Beam and Military lasers now have distinct continuous firing sounds with short attack and release ramps; Pulse and Mining retain their original firing effects. Player colours depend on the weapon: Pulse red, Beam orange, Military white, and Mining instrument-bar magenta. Each ordinary AI ship selects a persistent Pulse / Beam / Military loadout at creation: chances are 90/7/3% at Harmless through Poor, 70/21/9% at Average through Competent, and 50/35/15% at Dangerous through Elite. Police Vipers replace any Pulse result with Beam, giving Beam/Military chances of 97/3%, 91/9% and 85/15% across those bands without another roll. Colours follow that ship's weapon: red / orange / white. Cougar always has Beam and Constrictor Military. Thargoids always have Beam (power 9), while Thargons (Tharglets) always have Pulse (power 5), regardless of player rating; both remain light blue. Player damage per hit is unchanged; successful AI hits now use the same base damage for the same laser class against both the player and other AI ships (Pulse 5, Beam 9, Military 11). AI Pulse shots have a minimum 10-step interval; Beam and Military use uninterrupted 6–18-step bursts with damage checks every 6 and 3 steps, respectively. Each incoming damaging laser hit retriggers its impact sound. See [AI bursts](../game-docs/2026-10-03-ai-laser-bursts.md). Player beam jitter is cosmetic: targeting stays at the crosshair centre. AI beams originate at each model's `gun_node`, with centred bow muzzles for Sidewinder, Gecko, Adder and Moray; even correctly aimed shots can miss, with a linearly interpolated chance of 10% at 1,000 units or less, 20% at 3,000, 30% at 5,000 and 50% at 7,000, preserving the beam without causing damage. See [LASERS.md](LASERS.md) for weapon timing, targeting and runtime validation.
 
 Sprite and bitmap drawing uses fixed left/right rotation loops from `asm/sprite_rows.inc`, including clipped sprites. It never patches executable instructions, avoiding stale rotation opcodes in the instruction cache of 68020 and later CPUs. Each rotation still uses at most eight steps on the 68000. This change concerns sprite rendering; compatibility with other Atari display hardware and operating systems requires separate testing.
 
@@ -382,8 +444,23 @@ code is fatal on hosts that abort on a zero divide.
 
 ## Cargo inspections
 
-Fuel Scoop collection no longer adds an immediate legal penalty. Each entry into the station protection zone (S) checks all cargo: Firearms add 2 points per complete tonne; Slaves and Narcotics add 4. Inspections apply under all governments, saturate at 255, and repeat only after travelling at least 512 world units beyond the S boundary and re-entering the zone. Launching and switching flight screens do not trigger another inspection. Purchase penalties and the existing once-per-system police response remain unchanged.
+Fuel Scoop collection no longer adds an immediate legal penalty. Each entry into the station protection zone (S) checks all cargo: Firearms add 2 points per complete tonne; Slaves and Narcotics add 4. Inspections apply under all governments, saturate at 255, and repeat only after travelling at least 512 world units beyond the S boundary and re-entering the zone. Launching and switching flight screens do not trigger another inspection. Cloaking defers a pending inspection until the player becomes visible inside S; it does not reset a completed inspection. Purchase penalties and the existing once-per-system police response remain unchanged.
 
+
+## Planet surfaces
+
+Flight planets have seeded markings over their whole spherical surface: blue
+or light blue seas on green/light green worlds, green or light green continents
+on blue/light blue worlds, and dark grey craters on light grey worlds. Other
+planet colours have continents in a different seeded colour. Details appear
+from a projected diameter of approximately
+24 pixels. Hyperspace arrivals vary the longitude while preserving geography.
+`Planets: ON / OFF` in Options is saved with the commander. ON also renders
+the selected planet at zero rotation on Planet Data; OFF uses the original
+plain flight globe and textured bitmap. The default is OFF for new games and
+older saves; newly saved commanders retain the selected setting.
+See [Procedural planet surfaces](../game-docs/2026-09-25-procedural-planet-surfaces.md)
+for rendering, performance and verification details.
 
 ## Automated checks
 
@@ -391,3 +468,69 @@ Run `python -B -m unittest discover -s src_atari/tests -v` from the project root
 The retained tests cover binary formats, asset conversion and build tooling;
 they do not emulate the game CPU. Gameplay and audio checks require Hatari
 or original hardware. Enhanced builds and PNG tests require Pillow.
+
+## Scramble ID
+
+Entering Equip in an Anarchy station offers **Scramble ID** for **5,000 CR**
+through the standard Yes/No dialog (mouse or Y/N/Escape). Status then shows
+`??-???`. The service persists in saved commanders until a new hull is acquired.
+With a Fugitive record (at least 50), each new human pirate has a 50% chance to
+ignore the player until attacked. Mission ships and escorts, Thargoids and
+Tharglets keep their existing hostility. Scramble ID does not change the legal
+record. In Multi-Government, Communist, Confederacy, Democracy and Corporate
+State systems, a hidden ID causes a docking ban on approach within 2,000 units
+inside S. The station sends one of the five existing denial messages. Without
+a ban, Offender/Fugitive players instead receive one of ten unwelcoming
+clearances. Anarchy, Feudal and Dictatorship exempt both policies. A banned
+manual docking attempt is rejected even at perfect alignment. Contact causes
+normal station-impact damage; repeated contact drains shields and then energy.
+See [Scramble ID rules and validation](../game-docs/2026-10-03-scramble-id.md).
+
+## Cockpit communications
+
+Messages addressed to the player pulse only the recipient ID in the engine colour, including a scrambled `??-???`; NPC recipients and the rest of the text stay yellow.
+
+Up to three yellow messages appear at the top left of the flight viewport,
+oldest first. Arrivals reuse the hyperspace countdown beep, including on UI screens.
+The receipt retains its own voice identity so rapid messages restart only that voice. One shared timer removes the
+oldest message every seven seconds in 3D and pauses in UI. New UI arrivals
+immediately replace the oldest entry when full. Text
+is drawn only in 3D. Illegal station-zone jettison selects one of five warnings.
+Anarchy and the Thargoid-controlled station do not warn or penalize dumping.
+Stations greet departing civilian AI ships and Clean players with one of ten equally likely departure messages; police Vipers and alien stations are excluded.
+Offender and Fugitive players receive a separate set of ten cautionary farewells,
+except in Anarchy, where all players receive the ordinary departure set.
+A positive cargo inspection on entry into the station S zone sends one of ten
+contraband warnings, without changing the existing penalty amounts or docking rules.
+Active Cloaking Device defers the inspection until the player becomes visible
+inside S; completed scans still rearm only beyond the existing outer S-zone
+hysteresis boundary, not when cloaking is toggled.
+Within S and at most 2,000 units from a human station, the player receives a docking clearance or leave-area warning according to the existing permission rules. Every clearance and denial uses this distance limit, including revocation after an earlier clearance. A station hit sets the ban and adds the existing 10 legal-record points immediately (capped at 255); its warning arrives immediately only within 2,000 units, otherwise on the next close approach. Sending a denial sets the same visit flag, so repeated hits cannot repeat it. Leaving S rearms notifications without clearing the ban.
+Death, new/load game, hyperspace and docking clear the queue. See
+[Communications](../game-docs/2026-10-04-comm-messages.md) for IDs, geometry and tests.
+
+AI ships use the same queue for trader greetings and first-hit protests, pirate
+threats and friendly truce greetings, police Viper threats and unreadable Thargoid
+transmissions. Each real event has one 50% chance to send one of ten variants;
+Offender and Fugitive players receive cautious trader greetings. Tharglets,
+Cougars and Constrictors remain silent. Radio observes existing decisions without
+changing combat, spawns, missions or gameplay randomness. See
+[AI radio rules and validation](../game-docs/2026-10-04-ai-radio.md).
+
+## I.F.F. Unit
+
+The Zerion Sentinel I.F.F. Unit replaces the former Energy Bomb in Equip.
+Without it, every visible scanner contact is steady yellow and pressing I
+reports `I.F.F. Not Installed`. With it, scanner colours, hostile-contact
+flashing and ship identification work as before. Missile locking, the compass,
+radio messages, AI hostility and mission logic do not depend on I.F.F.
+
+The unit uses the same hull-category prices and shop availability as the item
+it replaces, occupies one tonne, and can be sold for half its purchase price.
+It is permanent equipment, not a consumable. New default commanders do not
+carry it. Existing saved equipment slot 8 becomes I.F.F. without changing the
+256-byte commander format; an old fitted Energy Bomb becomes an installed unit.
+Tab no longer activates a weapon. The former bomb handler, sound and electrical
+discharge renderer have been removed from this enhanced version.
+
+See [I.F.F. implementation and verification](../game-docs/2026-10-06-iff-unit.md).

@@ -454,12 +454,13 @@ s80: dc 24,47,-31
 
 * ---- C A R G O   C A N I S T E R ----
 
+; Mesh, surface vectors and visual/target radii scaled to 50% of the previous size.
 barrel:
 
 	dc.l barrel_nodes
 	dc.l barrel_surfaces
 	dc.l barrel_text
-	dc 6,9,28,17,11,0,1,50,0,3,0,0,0,0,0,0,0,0
+	dc 6,9,14,17,11,0,1,25,0,3,0,0,0,0,0,0,0,0
 
 barrel_text:
 
@@ -468,8 +469,8 @@ barrel_text:
 
 barrel_nodes:
 
-	dc 24,16,0,0,24,5,15,0,24,-13,9,0,24,-13,-9,0,24,5,-15,0,-24,16,0,0
-	dc -24,5,15,0,-24,-13,9,0,-24,-13,-9,0,-24,5,-15,0
+	dc 12,8,0,0,12,3,8,0,12,-7,5,0,12,-7,-5,0,12,3,-8,0,-12,8,0,0
+	dc -12,3,8,0,-12,-7,5,0,-12,-7,-5,0,-12,3,-8,0
 
 barrel_surfaces:
 
@@ -478,31 +479,31 @@ barrel_surfaces:
 
 barrel_type1:
 
-s81: dc 24,0,0
+s81: dc 12,0,0
 	dc.l s82
 	dc 1,43,0,4,3,2,1,-1
 	dc 0
-s82: dc 0,10,8
+s82: dc 0,5,4
 	dc.l s83
 	dc 1,6,0,5,6,1,-1
 	dc 0
-s83: dc 0,-4,12
+s83: dc 0,-2,6
 	dc.l s84
 	dc 1,7,1,6,7,2,-1
 	dc 0
-s84: dc 0,-13,0
+s84: dc 0,-7,0
 	dc.l s85
 	dc 1,8,2,7,8,3,-1
 	dc 0
-s85: dc 0,-4,-12
+s85: dc 0,-2,-6
 	dc.l s86
 	dc 1,51,3,8,9,4,-1
 	dc 0
-s86: dc 0,10,-8
+s86: dc 0,5,-4
 	dc.l s87
 	dc 1,11,0,5,9,4,-1
 	dc 0
-s87: dc -24,0,0
+s87: dc -12,0,0
 	dc.l 0
 	dc 1,42,5,9,8,7,6,-1
 	dc 0
@@ -1059,7 +1060,7 @@ ferdela:
 	dc.l ferdela_nodes
 	dc.l ferdela_surfaces
 	dc.l ferdela_text
-	dc 9,18,49,80,22,0,1,55,20,0,2,1,0,3,1,5,70,100
+	dc 9,18,49,80,22,0,1,55,20,5,2,1,0,3,1,5,70,100
 
 ferdela_text:
 
@@ -1443,12 +1444,13 @@ s212: dc 0,0,-35
 
 * ---- M I S S I L E ----
 
+; Mesh, surface vectors and visual/target radii scaled to 30% of the previous size.
 missile:
 
 	dc.l missile_nodes
 	dc.l missile_surfaces
 	dc.l missile_text
-	dc 8,16,38,1,42,0,1,68,40,6,0,0,0,0,0,0,0,0
+	dc 8,16,11,1,42,0,1,20,40,6,0,0,0,0,0,0,0,0
 
 missile_text:
 
@@ -1457,9 +1459,9 @@ missile_text:
 
 missile_nodes:
 
-	dc 0,0,68,0,8,-8,36,0,8,8,36,0,-8,8,36,0,-8,-8,36,0,8,8,-44,0,8,-8,-44
-	dc 0,-8,-8,-44,0,-8,8,-44,0,12,12,-44,0,12,-12,-44,0,-12,-12,-44,0,-12
-	dc 12,-44,0,-8,8,-12,0,-8,-8,-12,0,8,8,-12,0,8,-8,-12,0
+	dc 0,0,20,0,2,-2,11,0,2,2,11,0,-2,2,11,0,-2,-2,11,0,2,2,-13,0,2,-2,-13
+	dc 0,-2,-2,-13,0,-2,2,-13,0,4,4,-13,0,4,-4,-13,0,-4,-4,-13,0,-4
+	dc 4,-13,0,-2,2,-4,0,-2,-2,-4,0,2,2,-4,0,2,-2,-4,0
 
 missile_surfaces:
 
@@ -1468,45 +1470,45 @@ missile_surfaces:
 
 missile_type1:
 
-s213: dc -16,0,4
+s213: dc -5,0,1
 	dc.l s214
 	dc 1,1,0,4,3,-1
 	dc 0
-s214: dc 0,-16,4
+s214: dc 0,-5,1
 	dc.l s215
 	dc 1,2,0,4,1,-1
 	dc 0
-s215: dc 16,0,4
+s215: dc 5,0,1
 	dc.l s216
 	dc 1,1,0,2,1,-1
 	dc 0
-s216: dc 0,16,4
+s216: dc 0,5,1
 	dc.l s217
 	dc 1,2,0,3,2,-1
 	dc 0
-s217: dc 0,-8,0
+s217: dc 0,-2,0
 	dc.l s218
 	dc 1,20,1,6,7,4,-1
 	dc 1,1,16,10,6,-1
 	dc 1,1,14,11,7,-1
 	dc 0
-s218: dc 0,8,0
+s218: dc 0,2,0
 	dc.l s219
 	dc 1,20,2,5,8,3,-1
 	dc 1,1,15,9,5,-1
 	dc 1,1,13,12,8,-1
 	dc 0
-s219: dc 0,0,-44
+s219: dc 0,0,-13
 	dc.l s220
 	dc 1,31,7,6,5,8,-1
 	dc 0
-s220: dc 8,0,0
+s220: dc 2,0,0
 	dc.l s221
 	dc 1,2,1,6,5,2,-1
 	dc 1,1,16,10,6,-1
 	dc 1,1,15,9,5,-1
 	dc 0
-s221: dc -8,0,0
+s221: dc -2,0,0
 	dc.l 0
 	dc 1,2,3,8,7,4,-1
 	dc 1,1,13,12,8,-1
@@ -2724,17 +2726,19 @@ worm:
 	dc.l worm_nodes
 	dc.l worm_surfaces
 	dc.l worm_text
-	dc 7,10,30,40,17,0,1,38,24,2,0,0,0,3,0,5,0,90
+	dc 3,3,30,40,17,0,1,38,24,2,0,0,0,3,0,5,0,90
 
 worm_text:
 
 	dc.b 'Escape Capsule',0
 	even
 
+; Original C64 SHIP_ESCAPE_POD vertices, in the same model units.
 worm_nodes:
-
-	dc 10,-10,35,0,-10,-10,35,0,5,6,15,0,-5,6,15,0,15,-10,25,0,-15,-10,25
-	dc 0,26,-10,-25,0,-26,-10,-25,0,8,14,-25,0,-8,14,-25,0,0,-10,35,0
+	dc -7,0,36,0
+	dc -7,-14,-12,0
+	dc -7,14,-12,0
+	dc 21,0,0,0
 
 worm_surfaces:
 
@@ -2742,74 +2746,44 @@ worm_surfaces:
 	dc.l worm_type1
 	dc.l worm_type2
 
+; Random blue/orange variants each need their own relocatable face list.
+; C64 face vectors have a 2^4 scale; this renderer uses model-space vectors.
 worm_type1:
 
-s410: dc 0,11,9
-	dc.l s411
-	dc 1,6,0,2,3,1,-1
+worm_face0: dc 3,0,-8
+	dc.l worm_face1
+	dc 1,7,1,2,3,-1
 	dc 0
-s411: dc 0,9,2
-	dc.l s412
-	dc 1,7,2,3,9,8,-1
+worm_face1: dc 2,6,2
+	dc.l worm_face2
+	dc 1,6,0,3,2,-1
 	dc 0
-s412: dc 9,8,4
-	dc.l s413
-	dc 1,7,4,2,0,-1
+worm_face2: dc 2,-6,2
+	dc.l worm_face3
+	dc 1,8,0,1,3,-1
 	dc 0
-s413: dc -9,8,4
-	dc.l s414
-	dc 1,7,1,3,5,-1
-	dc 0
-s414: dc 8,6,2
-	dc.l s415
-	dc 1,8,6,8,2,4,-1
-	dc 0
-s415: dc -8,6,2
-	dc.l s416
-	dc 1,8,5,3,9,7,-1
-	dc 0
-s416: dc 0,0,-25
-	dc.l s417
-	dc 1,31,7,9,8,6,-1
-	dc 0
-s417: dc 0,-10,0
+worm_face3: dc -7,0,0
 	dc.l 0
-	dc 1,19,0,4,6,7,5,1,-1
+	dc 1,8,0,2,1,-1
 	dc 0
 
 worm_type2:
 
-s418: dc 0,11,9
-	dc.l s419
-	dc 1,6,0,2,3,1,-1
+worm_alt_face0: dc 3,0,-8
+	dc.l worm_alt_face1
+	dc 1,58,1,2,3,-1
 	dc 0
-s419: dc 0,9,2
-	dc.l s420
-	dc 1,7,2,3,9,8,-1
+worm_alt_face1: dc 2,6,2
+	dc.l worm_alt_face2
+	dc 1,59,0,3,2,-1
 	dc 0
-s420: dc 9,8,4
-	dc.l s421
-	dc 1,7,4,2,0,-1
+worm_alt_face2: dc 2,-6,2
+	dc.l worm_alt_face3
+	dc 1,56,0,1,3,-1
 	dc 0
-s421: dc -9,8,4
-	dc.l s422
-	dc 1,7,1,3,5,-1
-	dc 0
-s422: dc 8,6,2
-	dc.l s423
-	dc 1,8,6,8,2,4,-1
-	dc 0
-s423: dc -8,6,2
-	dc.l s424
-	dc 1,8,5,3,9,7,-1
-	dc 0
-s424: dc 0,0,-25
-	dc.l s425
-	dc 1,31,7,9,8,6,-1
-	dc 0
-s425: dc 0,-10,0
+worm_alt_face3: dc -7,0,0
 	dc.l 0
-	dc 1,19,0,4,6,7,5,1,-1
+	dc 1,56,0,2,1,-1
 	dc 0
 
 * ---- P A N E L # 1 ----

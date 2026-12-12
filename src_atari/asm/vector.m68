@@ -176,6 +176,8 @@ q_vector_m68_9:
 	cmp #log_exploding,logic(a5) ; exploding ?
 ; Quelo: 	if <eq> then.s						yes
 	bne.s q_vector_m68_15
+	tst.w shield_flash(a5) ; lethal shield hits show the hull for this frame
+	bgt.s q_vector_m68_15
 	move exp_rad(a5),hits_rad(a5)
 q_vector_m68_15:
 	bsr check_sights ; check if in the sights
@@ -384,11 +386,17 @@ q_vector_m68_32:
 
 	q_subr draw_it
 
+	tst.w shield_flash(a5)
+	ble.s .normal
+	move.w type(a5),d0
+	bra.s .mesh ; EXPLODE_OBJECT may already have set POINT/LOG_EXPLODING
+.normal:
 	cmp #log_exploding,logic(a5) ; exploding ?
 	beq draw_explosion ; yes, draw explosion and return
 	move type(a5),d0 ; get object type
 	btst #point,flags(a5) ; planet/sun ?
 	bne draw_point ; yes
+.mesh:
 	cmp #platlet,d0 ; platlet ?
 ; Quelo: 	if <ne> then.s						no
 	beq.s q_vector_m68_33
@@ -490,6 +498,16 @@ q_vector_m68_40:
 q_vector_m68_43:
 	addq.l #2,a4 ; skip colour
 q_vector_m68_44:
+	tst.w shield_flash(a5)
+	ble.s .panel_colour
+	moveq #shield_flash_panel,d0 ; uniform flash, including engine panels
+	cmp.w #thargoid,type(a5)
+	beq.s .alien_panel
+	cmp.w #thargon,type(a5)
+	bne.s .panel_colour
+.alien_panel:
+	moveq #shield_flash_alien_panel,d0
+.panel_colour:
 	asl #4,d0 ; index into panel colour table
 	lea panel_colours(pc),a0
 	lea (a0,d0),a0
@@ -633,6 +651,16 @@ q_vector_m68_72:
 	q_subr draw_line
 
 	move (a4)+,d0 ; fetch line colour
+	tst.w shield_flash(a5)
+	ble.s .line_colour
+	moveq #shield_flash_panel,d0 ; lines share the hull flash colour
+	cmp.w #thargoid,type(a5)
+	beq.s .alien_line
+	cmp.w #thargon,type(a5)
+	bne.s .line_colour
+.alien_line:
+	moveq #shield_flash_alien_panel,d0
+.line_colour:
 	asl #4,d0 ; index into panel colour table
 	lea panel_colours(pc),a0
 	lea (a0,d0),a0
@@ -952,7 +980,7 @@ q_vector_m68_100:
 * Regs:  ?
 * Subr:  ?
 
-	q_subr check_sights
+	q_subr check_sights,global
 
 	move.l obj_range(a5),d2 ; fetch objects range
 	move.l d2,d3 ; determine amount to scale z coord to
@@ -991,9 +1019,11 @@ q_vector_m68_101:
 q_vector_m68_103:
 	cmp d0,d1
 	q_ret hi ; no, return
-	tst laser_type(a6) ; identification also works without a fitted laser
-	bmi.s .identify
-	st in_sights(a6) ; preserve the original laser/missile targeting rules
+	tst laser_type(a6) ; only laser hit detection needs a fitted laser
+	bmi.s .missile
+	st in_sights(a6)
+.missile:
+	; Missile acquisition and identification work in every view without a laser.
 	cmp #1,missile_state(a6) ; missile armed ?
 	bne.s .identify
 	move.l a5,a4
@@ -1180,6 +1210,7 @@ q_vector_m68_109:
 
 * Table of plane colour data for the panels.
 
+	xdef panel_colours
 panel_colours:
 
 	dc.w $0000,$0000,$0000,$0000

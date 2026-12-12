@@ -1,5 +1,11 @@
+	xref loot_init,loot_removed
+	xref ai_comm_observe,ai_comm_clear,ai_comm_created,ai_comm_tick
 	include "common.def"
-	xref init_ai_laser_colour
+	xref comm_draw,comm_reset,comm_departure_player
+	xref comm_arrival_check
+	xdef spcstn_space
+	xref courier_dock,courier_continue
+	xref ship_ai_init,ship_flash_tick,ai_laser_tick
 ; Ported from src_orig/asm/main.m68; edit this copy.
 * @@   @@	 @@    @@@@@@ @@   @@
 * @@@ @@@	@@@@	 @@   @@@  @@
@@ -26,7 +32,7 @@
 	ifne blit_ok
 	xref wait_clear
 	endc
-	xref registration_assign,registration_new_player
+	xref registration_assign,registration_new_player,scramble_pirate
 
 	xref calc_distance,fx,build_number,check_docked,reset_system,start_fade
 	xref front_view,set_roll_angles,random,status,wait,gen_prices,message
@@ -34,6 +40,7 @@
 	xref publish_rcs_sound,stop_rcs_sound
 	xref wait_key,clear_image,swap_screen,clear_input,hexagon
 	xref disp_message,damping,print_string,launch_system,get_range,draw_object
+	xref disp_pulse_message
 	xref world_x_rotate,world_z_rotate,do_logic,move,hyperspace
 	xref disp_debug,mini_radar,obj_data,rand,check_hack,launch_sequence
 	xref remove_radar,radar,ecm,draw_sight,recharge,dock_check
@@ -41,7 +48,6 @@
 	xref draw_lasers,orthogonal,torus_drive,collision,update_inst,run_docking
 	xref check_cargo,check_police,check_inflight,draw_space,text_blatt,docking_sequence
 	xref retarget
-	xref draw_bomb_discharge
 
 * ---- LOCAL CONSTANTS ----
 
@@ -91,9 +97,7 @@ fuel_dist: equ max_ctemp*23/24 ; temperature for fuel scooping
 	jsr update_inst ; update instruments (as required)
 	bra q_main_m68_2
 q_main_m68_1:
-	ifne blit_ok
-	jsr wait_clear ; no clear this frame, so nothing may still be filling
-	endc
+	q_wait_clear ; no clear this frame, so nothing may still be filling
 q_main_m68_2:
 	bsr do_countdown ; perform any countdown
 	bsr damping ; automatic damping
@@ -129,7 +133,8 @@ q_main_m68_9:
 	btst #in_use,flags(a5) ; object in use ?
 ; Quelo: 		if <ne> then					yes
 	beq q_main_m68_11
-	clr ai_laser(a5) ; enemy beams last for one game frame
+	jsr ai_comm_tick ; one radio cooldown step, also off-screen and on UI
+	jsr ai_laser_tick ; advance pulse/burst state, also for off-screen ships
 	jsr get_range ; compute range
 	jsr collision ; check for collision/docking
 	jsr draw_object ; draw object
@@ -137,6 +142,7 @@ q_main_m68_9:
 	jsr mini_radar
 	jsr retarget ; refresh this ship's faction target
 	jsr do_logic ; perform logic
+	jsr ai_comm_observe ; radio observes the settled AI decision
 	jsr queue_ai_laser ; an off-screen ship may have fired this frame
 	jsr check_hit ; check for laser hit
 	tst roll_angle(a6) ; player rolling ?
@@ -195,13 +201,13 @@ q_main_m68_19:
 	beq.s q_main_m68_21
 	jsr draw_space ; planet/sun, starfield, then the remaining objects
 	jsr draw_lasers ; draw our lasers
-	jsr draw_bomb_discharge ; fresh electrical arcs on every rendered flight frame
 	jsr draw_sight ; draw laser sight
 	ifeq frame
 	jsr name_view ; the view name sits in the viewport and is cleared with it
 	endc
 	moveq #lgt_blue,d0 ; display any messages
 	jsr text_blatt
+	jsr comm_draw ; yellow communications are the final cockpit overlay
 *			jsr disp_debug
 	jsr swap_screen ; swap screens
 q_main_m68_21:
@@ -211,6 +217,7 @@ q_main_m68_23:
 	blo q_main_m68_23
 q_main_m68_24:
 q_main_m68_20:
+	jsr ship_flash_tick ; expire hit flashes, including ships outside the view
 	jsr remove_objects ; removed any flaged objects
 	jsr object_logic ; perform misc. object logic
 	jsr run_docking ; run docking computer
@@ -237,9 +244,7 @@ q_main_m68_20:
 	q_subr clear_objects,global
 
 	lea objects(a6),a0 ; clear object records
-	q_loop 1,obj_len*max_objects/2
-	clr (a0)+
-	q_next 1
+	q_clear_longs a0,obj_len*max_objects,d7,d6
 	lea obj_ctr(a6),a0 ; clear object counters
 	q_loop 1,max_obj_num
 	clr.b (a0)+
@@ -277,6 +282,13 @@ q_main_m68_20:
 ; Quelo: 		if <eq> then.s					yes
 	bne.s q_main_m68_25
 	move.l #no_target,target(a4) ; a fresh record has no AI target
+	clr.w ai_laser_cooldown(a4)
+	clr.w ai_laser_burst(a4)
+	clr.l ai_laser_target(a4)
+	clr.w ai_laser_loadout(a4)
+	clr.w shield_flash(a4) ; a newly allocated slot has no pending hit flash
+	clr.w pirate_truce(a4)
+	jsr ai_comm_clear
 	q_pop d7 ; restore D7
 	q_sec set ; carry flag (alloc ok)
 	rts ; return
@@ -306,10 +318,14 @@ q_main_m68_25:
 
 	q_subr create_object,global
 
+	jsr loot_init
+
 	clr ai_laser(a4) ; copied/reused object records never inherit a shot
 	clr.l cargo_mass(a4) ; copied/reused slots do not inherit exact-quantity cargo
 	move #-1,patrol_record(a4) ; encounter vipers opt in after creation
 	clr convoy_speed(a4) ; copied/reused records never inherit convoy membership
+	clr.l departure_deadline(a4)
+	clr.w departure_radius(a4)
 
 	movem.l d0-d2/d7/a0-a1,-(sp) ; save registers
 	move type(a4),d0 ; fetch object type
@@ -320,9 +336,7 @@ q_main_m68_25:
 	lea obj_data,a0
 	move.l (a0,d0),a0 ; fetch pointer to object data
 	lea nodes(a4),a1 ; copy bytes into record
-	q_loop 1,obj_data_len
-	move.b (a0)+,(a1)+
-	q_next 1
+	q_copy_longs a0,a1,obj_data_len,d7
 	move health(a4),pre_attack(a4) ; in full health
 	move.l surfaces(a4),a0 ; fetch no. of surface types
 	move (a0)+,d2
@@ -339,6 +353,7 @@ q_main_m68_30:
 	move.l (a0,d0),surfaces(a4)
 q_main_m68_27:
 	move energy_max(a4),health(a4) ; in full health
+	jsr ship_ai_init ; initialize shared hull statistics and defensive stores
 	tst velocity(a4) ; non-zero velocity ?
 ; Quelo: 	if <ne> then.s						yes
 	beq.s q_main_m68_31
@@ -351,10 +366,13 @@ q_main_m68_31:
 	bhs.s q_main_m68_33
 	lea obj_ctr(a6),a0 ; increment object counter
 	addq.b #1,(a0,d0)
-	move ship_type(a4),d0 ; trader ?
+	move ship_type(a4),d0 ; civilian traffic (spawn gate and torus) ?
+	cmp #typ_bounty,d0
+	beq.s .count_civilian
 	cmp #typ_trader,d0
 ; Quelo: 		if <eq> then.s					yes
 	bne.s q_main_m68_35
+.count_civilian:
 	q_inc trader_count(a6)
 	bra q_main_m68_36
 q_main_m68_35:
@@ -365,7 +383,9 @@ q_main_m68_35:
 q_main_m68_37:
 q_main_m68_36:
 q_main_m68_33:
+	jsr ai_comm_created ; discard copied radio state and assign a new lifetime
 	jsr registration_assign ; fresh identity, including copied objects
+	jsr scramble_pirate ; decide hostility only after installing this model
 	st obj_range(a4) ; object range not yet set up
 	movem.l (sp)+,d0-d2/d7/a0-a1 ; restore registers
 
@@ -424,6 +444,18 @@ q_main_m68_39:
 
 	q_subr remove_object
 
+	jsr loot_removed
+
+	clr.w ai_laser_cooldown(a5)
+	clr.w ai_laser_burst(a5)
+	clr.l ai_laser_target(a5)
+	clr.w ai_laser_loadout(a5)
+	clr.w shield_flash(a5) ; expire the flash as the object leaves the bubble
+	clr.w pirate_truce(a5)
+	move.l a4,-(sp)
+	move.l a5,a4
+	jsr ai_comm_clear
+	move.l (sp)+,a4
 	bclr #in_use,flags(a5) ; clear in use flag
 	bclr #remove,flags(a5) ; don't remove again
 	move type(a5),d0 ; planet or sun ?
@@ -433,10 +465,13 @@ q_main_m68_39:
 	lea obj_ctr(a6),a0 ; decrement object counter
 	subq.b #1,(a0,d0)
 	bsr repair_drive ; repair hyperdrive in witch space
-	move ship_type(a5),d0 ; trader ?
+	move ship_type(a5),d0 ; balance the civilian traffic count
+	cmp #typ_bounty,d0
+	beq.s .uncount_civilian
 	cmp #typ_trader,d0
 ; Quelo: 		if <eq> then.s					yes
 	bne.s q_main_m68_43
+.uncount_civilian:
 	q_dec trader_count(a6)
 	bra q_main_m68_44
 q_main_m68_43:
@@ -504,11 +539,9 @@ q_main_m68_49:
 
 	q_subr copy_object,global
 
-	q_push d7 ; save D7
-	q_loop 1,obj_len ; copy record
-	move.b (a5,d7),(a4,d7)
-	q_next 1
-	q_pop d7 ; restore D7
+	movem.l d7/a4-a5,-(sp)
+	q_copy_longs a5,a4,obj_len,d7 ; copy record
+	movem.l (sp)+,d7/a4-a5
 
 	q_ret
 
@@ -617,13 +650,15 @@ q_main_m68_49:
 	jsr check_hack ; check if program has been hacked
 	jsr launch_sequence ; display launch sequence
 	jsr reset_system ; reset star system
-	jsr init_ai_laser_colour ; keep normal AI beam colours fixed until the next trip
 	jsr launch_system ; create launch system
 	move.w #-1,checkpoint(a6) ; already inside S; suppress cargo/police checks on launch
 	move #-1,launch_spin(a6) ; spin as leaving
-	move #max_roll/4,roll_angle(a6)
+	move.w hull_roll(a6),d0
+	lsr.w #2,d0
+	move.w d0,roll_angle(a6)
 	jsr set_roll_angles
 	jsr front_view ; display front view
+	jsr comm_departure_player ; greeting survives the launch reset and animation
 	move mission(a6),d0 ; mission #1 state #6 ?
 ; Quelo: 	if d0 <eq> #$16 then.s				yes
 	cmp #$16,d0
@@ -667,7 +702,7 @@ q_main_m68_51:
 ; Quelo: 		if <ne> then.s					yes
 	beq.s q_main_m68_55
 	lea text3(pc),a0 ; print message
-	jsr disp_message
+	jsr disp_pulse_message
 	bra q_main_m68_56
 q_main_m68_55:
 	move count_down(a6),d0 ; countdown changed ?
@@ -762,6 +797,8 @@ q_main_m68_60:
 
 	q_subr docking
 
+	jsr comm_reset ; arrival ends all in-flight communications
+
 	clr count_down(a6) ; clear any count down
 	clr jump_trigger(a6)
 	clr just_docked(a6) ; clear 'just docked' flag
@@ -776,7 +813,9 @@ q_main_m68_60:
 q_main_m68_61:
 	jsr start_fade ; start music fade
 	st docked(a6) ; we are docked
-	jmp dock_check ; check for mission messages
+	jsr courier_dock ; settle only on real docking, before story missions
+	jsr dock_check ; check for mission messages
+	jmp courier_continue ; honour navigation that dismissed the delivery receipt
 
 
 * **********************************
@@ -805,9 +844,13 @@ q_main_m68_63:
 ; Quelo: 	if.l d0 <lo> #spcstn_space then.s	yes
 	cmp.l #spcstn_space,d0
 	bhs.s q_main_m68_65
-; The low checkpoint byte tracks physical entry independently of the
+; The low checkpoint byte tracks a completed scan independently of the
 ; compass, which PREPARE_COCKPIT resets when returning from a flight menu.
+; Cloaked entries stay pending until visible inside S. Only the existing
+; outer hysteresis boundary below rearms an already completed inspection.
 	tst.b checkpoint+1(a6)
+	bne.s cargo_already_checked
+	tst.w cloaking_on(a6)
 	bne.s cargo_already_checked
 	st checkpoint+1(a6)
 	jsr check_cargo ; update record before the existing police response
@@ -837,6 +880,7 @@ cargo_still_near_zone:
 	clr f_schar(a6) ; flag instrument change
 q_main_m68_71:
 q_main_m68_66:
+	jsr comm_arrival_check ; once per close approach, rearmed on physical S exit
 
 	q_ret
 
@@ -858,6 +902,13 @@ q_main_m68_66:
 
 	q_subr id_object,global
 
+	tst.w equip+iff_unit(a6)
+	bne.s .installed
+	clr.w id_trigger(a6)
+	lea iff_missing(pc),a0
+	jsr disp_message
+	bra beep ; same unavailable-equipment feedback as ECM
+.installed:
 	st id_trigger(a6) ; set ID trigger
 	lea text24(pc),a0 ; display message and exit
 	bra disp_message
@@ -924,7 +975,8 @@ q_main_m68_79:
 	q_subr warnings
 
 	clr condition(a6) ; condition green
-	cmp #max_energy*3/4,d0 ; energy below 3/4 ?
+	; CALC_ALTITUDE leaves cabin heat in D0, not the ship's energy.
+	cmp #max_energy*3/4,energy(a6) ; energy below 3/4 ?
 ; Quelo: 	if <lo> then.s						yes
 	bhs.s q_main_m68_81
 	move #1,condition(a6) ; condition yellow
@@ -1056,9 +1108,11 @@ q_main_m68_112:
 	q_ret lo ; no, return
 	tst equip+fuel_scoop(a6) ; carrying fuel scoop ?
 	q_ret eq ; no, return
-	cmp #max_speed/2,speed(a6) ; moving at 1/2 speed or more ?
+	move.w speed(a6),d0
+	cmp.w hull_scoop_speed(a6),d0 ; moving at 1/2 speed or more ?
 	q_ret lo ; no
-	cmp #70,equip+fuel(a6) ; fuel tanks full ?
+	move.w equip+fuel(a6),d0
+	cmp.w hull_fuel(a6),d0 ; fuel tanks full ?
 	q_ret eq ; yes, return
 	q_inc equip+fuel(a6) ; increase fuel
 	clr f_fuel(a6) ; update display
@@ -1184,9 +1238,7 @@ q_main_m68_118:
 	move.b #1,flags(a4) ; in use
 	lea escape_data(pc),a0 ; set up coords and vectors
 	lea xpos(a4),a1
-	q_loop 1,(3*2+3*3)
-	move (a0)+,(a1)+
-	q_next 1
+	q_copy_longs a0,a1,(3*2+3*3)*2,d7
 	move #log_peel_off,logic(a4) ; peel off to right
 	move #50,peel_x_count(a4)
 	move #20,peel_x(a4)
@@ -1195,7 +1247,7 @@ q_main_m68_118:
 	st on_course(a4)
 	st velocity(a4)
 	move #log_escape,next_logic(a4) ; escape after peel off
-	move #cobra,type(a4) ; it's a cobra
+	move.w hull_model(a6),type(a4) ; abandoned player hull
 	jsr create_object ; create the object
 	move.l player_registration(a6),registration_id(a4) ; abandoned hull keeps its ID
 	jsr registration_new_player ; replacement hull receives a new ID
@@ -1205,9 +1257,7 @@ q_main_m68_118:
 	bsr lock_controls ; lock the controls
 	bsr front_view ; force front view
 	lea hold(a6),a0 ; empty the hold (except special)
-	q_loop 1,max_products-2
-	clr.l (a0)+
-	q_next 1
+	q_clear_longs a0,(max_products-2)*4,d7,d6
 	q_sfx missile ; use missile effect
 	lea text6(pc),a0 ; print ok message and return
 	jmp disp_message
@@ -1245,5 +1295,6 @@ text17: dc.b 'Drive repaired',0
 text18: dc.b 'Cloaking active',0
 text19: dc.b 'Jammer active',0
 text24: dc.b 'ID active',0
+iff_missing: dc.b 'I.F.F. Not Installed',0
 text29: dc.b 'Capsule Not Installed',0
 text30: dc.b 'Capsule Malfunction!',0

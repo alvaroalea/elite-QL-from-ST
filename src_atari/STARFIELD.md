@@ -12,9 +12,9 @@ The original algorithms are by Ian Bell and David Braben. The implementation was
 
 Each of the existing 15 particles per view has signed 16.16 screen offsets and an unsigned 8.8 depth. The four views retain independent particle arrays. Near particles move faster than distant ones.
 
-Normal translation maps the game's speed, bounded to 0..22, linearly to a visual speed of 1..33 in all four views. Zero throttle retains a slow drift, restoring the original ST starfield's nonzero-minimum behavior within the depth-dependent BBC/C64 model. Full throttle advances depth and sideways travel at 150% of the previous maximum rate. The increase is spread over the whole throttle range; there is no special boost at full throttle.
+Normal translation follows absolute ship speed, bounded by the current hull's maximum, with Cobra Mk III's speed of 22 as the fixed reference in all four views. Cobra retains its visual speed range of 1..33. Faster ships therefore have faster full-throttle starfields, and slower ships have slower ones; equal absolute speeds produce equal translation rates across hulls. Zero throttle retains the same slow drift, and the increase is linear with no special boost at full throttle.
 
-The shared depth step is `64 + floor(speed * 2048 / 22)`, ranging from 64 to 2112 in 8.8 units. Fractional visual speed is retained instead of rounding to whole speed units. This changes only starfield translation; ship speed, steering and object movement are unchanged.
+The shared depth step is `64 + floor(min(speed, hull_speed) * 2048 / 22)` in 8.8 units. At full speed it is 1088 for Anaconda (speed 11), 2112 for Cobra Mk III (22), and 2949 for Asp MkII (31). Fractional visual speed is retained instead of rounding to whole speed units. Retro rockets use the current hull's reverse speed with the same fixed Cobra reference. This changes only starfield translation; ship speed, steering and object movement are unchanged.
 
 - Forward/rear depth changes by the shared step. Radial displacement uses the original `q = (step / depth_high_byte) | 1`, multiplied by the signed integer screen offset. The subpixel remainder and the BBC odd-quotient rounding are retained.
 - Forward particles that leave the viewport or become nearer than depth 16 respawn at a random distant position. The depth byte uses the original `random | 144`; the new position avoids the immediate centre.
@@ -46,7 +46,7 @@ The view-dependent in-plane/vertical angles are:
 
 The flight frame draws the distant white sky first, then the planet and sun, then the moving starfield, followed by all other 3D objects, laser beams, the laser sight and viewport messages. Stars therefore overlay the planet and sun, while ships, stations, other objects and the UI can cover them. Each object layer retains its existing depth order. The unfiltered renderer used by hangars and other scenes is unchanged. The starfield draws the current particle positions, then rotates and advances them for the following frame. Coordinates are checked after rotation and movement; invalid depths are recycled before division. Coloured jump trails keep their existing repeated drawing, duration and growth. The existing witchspace suppression remains in effect.
 
-The runtime no longer loads `DCOS.DAT` or `DSIN.DAT`, and their former 29,412-byte workspace allocation is removed. The original files under `assets` remain unchanged for reference. Builds omit the files from the disk images and remove stale copies from their generated distribution directory.
+The runtime no longer loads `DCOS.DAT` or `DSIN.DAT`, and their former 29,412-byte workspace allocation is removed. The unused files have been deleted from this tree's `assets` and working backups. Builds omit them from disk images and still remove stale copies from their generated distribution directory. The preserved original game continues to use its separate copies in `src_orig/assets`; those files and the historical source archive are unchanged.
 
 ## Distant white sky
 

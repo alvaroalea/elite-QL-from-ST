@@ -183,6 +183,10 @@ def compile_assets(root, altgfx=False):
     data = bytearray(layout['bitmap_bytes'])
     struct.pack_into('>'+str(len(entries))+'I', data, 0, *(entry['offset'] for entry in entries))
     for entry in entries:
+        if not entry.get('export', True):
+            if entry['offset'] != 0:
+                raise ValueError('Unexported bitmap must have a null table entry')
+            continue
         sheet, rect, offset = entry['sheet'], entry['rect'], entry['offset']
         width, height = rect[2:]
         pixels = crop(sheets[sheet], layout['sheets'][sheet], rect)
@@ -208,6 +212,9 @@ def compile_assets(root, altgfx=False):
         target = assets / name
         if not target.exists() or target.read_bytes() != data:
             target.write_bytes(data)
+    # Ship views are rendered from native geometry at runtime; retire old exports.
+    for name in ('SHIPSPRITES.IMG', 'SHIPSPRITES_SCALED.IMG', 'SHIPS_PACKED.IMG'):
+        (assets / name).unlink(missing_ok=True)
     return {name: len(data) for name, data in outputs.items()}
 
 

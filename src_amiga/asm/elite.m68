@@ -54,9 +54,11 @@
 
 	xref initialise,attract,check_keys,quiet,game_logic,prepare_text
 	xref print_string,end_game,cockpit,read_key,put_bitmap,find_bitmap
+	xref comm_update,update_planet_data
 	xref prepare_rcs_frame
 
 	section text,code
+	cnop 0,4
 
 	q_global elite
 
@@ -69,12 +71,14 @@ q_elite_m68_5:
 	clr frame_count(a6) ; clear the frame counter
 	jsr prepare_rcs_frame
 	jsr check_keys ; scan keys and take action
+	jsr comm_update ; keep the comm clock current; UI pages pause message ageing
 	tst game_frozen(a6) ; game frozen ?
 ; Quelo: 			if <eq> then.s					no
 	bne.s q_elite_m68_7
 	tst docked(a6) ; docked ?
 	q_call eq,game_logic ; no, perform game logic
 q_elite_m68_7:
+	jsr update_planet_data ; animate F7 once per main-loop frame
 	tst game_over(a6) ; until game over
 	beq q_elite_m68_5
 q_elite_m68_6:
