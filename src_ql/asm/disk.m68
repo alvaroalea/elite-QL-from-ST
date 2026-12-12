@@ -25,19 +25,27 @@
 	xref restore_cursor,print_centre,find_bitmap,put_bitmap,status,launch,data
 	xref buy_cargo,sell_cargo,equip_ship,galactic_chart,local_chart,inventory
 	xref market_prices,find_planet,options,error_box
+	xref ql_open,ql_read,ql_write,ql_close,ql_dir_first,ql_dir_next ; QL
 
 ; Original listing option: 	opt mex
 
 ; ---- LOCAL CONSTANTS ----
 
 max_shown: equ 17 ; maximum names per catalog screen
+err_nf: equ -7 ; QDOS: not found
+err_ef: equ -10 ; QDOS: end of file (no more files)
+err_df: equ -11 ; QDOS: drive full
+err_corrupt: equ -23 ; file shorter than a commander (own code)
+max_error: equ 23 ; last entry of DISK_ERRORS
+de_name: equ 0 ; catalog entry: name in capitals
+de_file: equ 10 ; catalog entry: QDOS file name
 
 ; ---- LOCAL VARIABLES ----
 
 	q_vars disk
 
 no_shown: rs.w 1 ; no. commanders shown on screen
-catalog_buffer: rs.b 44 ; catalog DTA buffer
+catalog_buffer: rs.b 44 ; catalog entry (QL_DIR_FIRST/NEXT)
 xc1: rs.w 1 ; highlight coords
 yc1: rs.w 1
 xc2: rs.w 1
@@ -314,13 +322,13 @@ q_disk_m68_8:
 	jsr print_string
 	lea player_name(a6),a0
 	jsr print_string
-	clr -(sp) ; attempt to open file
-	pea input(a6)
-	q_bdos f_open,8
+	lea input(a6),a0 ; attempt to open file
+	moveq #0,d1
+	jsr ql_open
 	move.l d0,d6 ; error ?
 ; Quelo: 	if <mi> then.s						yes
 	bpl.s q_disk_m68_9
-	cmp #-33,d0 ; file not found ?
+	cmp #err_nf,d0 ; file not found ?
 	bne disk_error ; no, display error message
 	lea text7(pc),a0 ; build message (not found)
 	lea pad(a6),a1
@@ -336,20 +344,19 @@ q_disk_m68_8:
 	jsr clear_input ; clear input line
 	bra no_highlight ; remove highlight and return
 q_disk_m68_9:
-	pea io_buffer(a6) ; load 256 bytes into buffer
-	q_push.l #256
-	q_push.w d6
-	q_bdos f_read,12
+	move.l d6,d1 ; load 256 bytes into buffer
+	lea io_buffer(a6),a0
+	move.l #256,d2
+	jsr ql_read
 	tst.l d0 ; disk error ?
 	bmi disk_error ; yes
 ; Quelo: 	if d0 <ne> #256 then.s				not enough bytes read
 	cmp #256,d0
 	beq.s q_disk_m68_11
-	moveq #-48,d0 ; issue error
+	moveq #err_corrupt,d0 ; issue error
 	bra disk_error
 q_disk_m68_11:
-	q_push d6 ; close file
-	q_bdos f_close,4
+	bsr close_file ; close file
 	bsr scramble ; unscramble buffer
 	lea io_buffer(a6),a0 ; copy buffer into game state array
 	lea game_state(a6),a1
@@ -441,25 +448,24 @@ q_disk_m68_11:
 	move.b (a0)+,(a1)+
 	q_next 1
 	bsr scramble ; scramble the buffer
-	clr -(sp) ; attempt to create file
-	pea input(a6)
-	q_bdos f_create,8
+	lea input(a6),a0 ; attempt to create file
+	moveq #1,d1
+	jsr ql_open
 	move.l d0,d6 ; disk error ?
 	bmi disk_error ; yes
-	pea io_buffer(a6) ; attempt to write game state array
-	q_push.l #256
-	q_push.w d6
-	q_bdos f_write,12
+	move.l d6,d1 ; attempt to write game state array
+	lea io_buffer(a6),a0
+	move.l #256,d2
+	jsr ql_write
 	tst.l d0 ; disk error ?
 	bmi disk_error ; yes
 ; Quelo: 	if d0 <ne> #256 then.s				disk full
 	cmp #256,d0
 	beq.s q_disk_m68_13
-	moveq #-47,d0
+	moveq #err_df,d0
 	bra disk_error
 q_disk_m68_13:
-	q_push d6 ; close file
-	q_bdos f_close,4
+	bsr close_file ; close file
 	tst.l d0 ; disk error ?
 	bmi disk_error ; yes
 	jsr clear_input ; clear input line
@@ -484,15 +490,14 @@ q_disk_m68_13:
 
 	jsr draw_highlight ; highlight icon
 	clr no_shown(a6) ; clear no. lines shown
-	pea catalog_buffer(a6) ; set DTA buffer address
-	q_bdos f_setdta,6
-	clr -(sp) ; search for a .CDR file
-	pea text13(pc)
-	q_bdos f_sfirst,8
+	moveq #-1,d6 ; no file open
+	lea text13(pc),a0 ; search for a _cdr file
+	lea catalog_buffer(a6),a1
+	jsr ql_dir_first
 	tst.l d0 ; disk error ?
 ; Quelo: 	if <mi> then.s						yes
 	bpl.s q_disk_m68_15
-	cmp #-33,d0 ; file not found ?
+	cmp #err_nf,d0 ; file not found ?
 	bne disk_error ; no, display disk error
 	lea text14(pc),a0 ; display message (no commanders)
 	jsr error_box
@@ -526,28 +531,21 @@ q_disk_m68_21:
 	moveq #magenta,d0 ; print commander's name
 	moveq #black,d1
 	jsr text_colour
-	lea catalog_buffer+30(a6),a0
-q_disk_m68_23:
-	move.b (a0)+,d0
-	cmp.b #'.',d0
-	beq q_disk_m68_24
-	jsr print_char
-	bra q_disk_m68_23
-q_disk_m68_24:
-	clr -(sp) ; open file
-	pea catalog_buffer+30(a6)
-	q_bdos f_open,8
+	lea catalog_buffer+de_name(a6),a0 ; QL: the entry holds the name
+	jsr print_string
+	lea catalog_buffer+de_file(a6),a0 ; open file
+	moveq #0,d1
+	jsr ql_open
 	move.l d0,d6 ; disk error ?
 	bmi disk_error ; yes
-	pea io_buffer(a6) ; read file into buffer
-	q_push.l #256
-	q_push.w d6
-	q_bdos f_read,12
+	move.l d6,d1 ; read file into buffer
+	lea io_buffer(a6),a0
+	move.l #256,d2
+	jsr ql_read
 	tst.l d0 ; disk error ?
 	bmi disk_error ; yes
 	q_push d0 ; save no. bytes read
-	q_push d6 ; close file
-	q_bdos f_close,4
+	bsr close_file ; close file
 	cmp #256,(sp)+ ; corrupt file ?
 ; Quelo: 		if <ne> then.s					yes
 	beq.s q_disk_m68_25
@@ -595,8 +593,9 @@ q_disk_m68_26:
 	cmp #27,d0 ; ESC ?
 	beq no_highlight ; yes, remove highlight
 q_disk_m68_27:
-	q_bdos f_snext,2 ; search for next match
-	cmp.l #-49,d0
+	lea catalog_buffer(a6),a1 ; search for next match
+	jsr ql_dir_next
+	cmp.l #err_ef,d0
 	beq q_disk_m68_18
 	tst.l d0 ; disk error ?
 	bmi disk_error ; yes, display error
@@ -747,7 +746,8 @@ q_disk_m68_33:
 
 ; This routine is executed whenever a disk error occurs.
 
-; Entry: D0.L = disk error (GEMDOS)
+; Entry: D0.L = disk error (QDOS error code, or ERR_CORRUPT)
+;		 D6.L = channel of the file currently open, or negative
 ; Exit:  None (jumps to DISK)
 
 ; Regs: ?
@@ -756,16 +756,11 @@ q_disk_m68_33:
 	q_subr disk_error
 
 	q_push d0 ; save error #
-	tst.l d6 ; file currently open ?
-; Quelo: 	if <pl> then.s						yes
-	bmi.s q_disk_m68_35
-	q_push d6 ; close it (ignore any error)
-	q_bdos f_close,4
-q_disk_m68_35:
+	bsr close_file ; close any open file (ignore any error)
 	q_pop d0 ; valid disk error ?
 	neg.l d0
-; Quelo: 	if d0 <hi> #49 then.s				no
-	cmp #49,d0
+; Quelo: 	if d0 <hi> #max_error then.s		no
+	cmp #max_error,d0
 	bls.s q_disk_m68_37
 	lea err0(pc),a0 ; print unknown error message
 	bra q_disk_m68_38
@@ -787,27 +782,30 @@ q_disk_m68_38:
 	bra no_highlight ; remove highlight and return
 
 
-; **************************************************
-; **											  **
-; ** CRITICAL_ERROR - CRITICAL DISK ERROR HANDLER **
-; **											  **
-; **************************************************
+; ***************************************
+; **								   **
+; ** CLOSE_FILE - CLOSE THE OPEN FILE **
+; **								   **
+; ***************************************
 
-; This routine is patched into the GEMDOS critical error vector ($101). It
-; is called every time a low level disk error occurs. It's entire function
-; is to set the return code of -1 so the error is passed to the required
-; calling routine.
+; Closes the file whose channel is in D6 (if any) and marks it closed.
 
-; Entry: None
-; Exit:  D0.L = -1
+; Entry: D6.L = channel, or negative if no file is open
+; Exit:  D0.L = 0 or QDOS error
+;		 D6.L = -1
 
-; Regs: ?
-; Subr: ?
+; Regs: D0/D1 corrupt.
+; Subr: QL_CLOSE
 
-	q_subr critical_error,global
+	q_subr close_file
 
-	move 4(sp),d0 ; set return code and abort
-	ext.l d0
+	moveq #0,d0
+	tst.l d6 ; file open ?
+	bmi.s q_disk_m68_c1
+	move.l d6,d1
+	jsr ql_close
+q_disk_m68_c1:
+	moveq #-1,d6
 
 	q_ret
 
@@ -1028,44 +1026,30 @@ disk_table:
 	dc.w -1
 	dc.l 0
 
-; Disk error messages.
+; Disk error messages, indexed by -(QDOS error code).
 
 disk_errors:
 
-	dc.l err0,err1,err2,err3,err4,err5,err6,err7,err8,err0
-	dc.l err10,err11,err1,err13,err14,err15,err16,err17,err0,err0,err0
-	dc.l err0,err0,err0,err0,err0,err0,err0,err0,err0,err0,err0
-	dc.l err32,err33,err34,err35,err36,err37,err0,err39,err40,err0
-	dc.l err0,err0,err0,err0,err46,err47,err48,err49
+	dc.l err0,err1,err0,err3,err0,err0,err6,err7,err8,err9
+	dc.l err10,err11,err12,err13,err14,err0,err16,err0,err0,err0
+	dc.l err20,err0,err22,err23
 
 err0: dc.b 'Unknown error!',0
-err1: dc.b 'General error!',0
-err2: dc.b 'Drive not ready!',0
-err3: dc.b 'Unknown command!',0
-err4: dc.b 'CRC error!',0
-err5: dc.b 'Bad request!',0
-err6: dc.b 'Seek error!',0
-err7: dc.b 'Unknown media!',0
-err8: dc.b 'Sector not found!',0
-err10: dc.b 'Write error!',0
-err11: dc.b 'Read error!',0
-err13: dc.b 'Write protected!',0
-err14: dc.b 'Disk changed!!',0
-err15: dc.b 'Unknown device!',0
-err16: dc.b 'Bad sector!',0
-err17: dc.b 'Insert disk!',0
-err32: dc.b 'Invalid function!',0
-err33: dc.b 'File not found!',0
-err34: dc.b 'Pathname not found!',0
-err35: dc.b 'Too many open files!',0
-err36: dc.b 'Access not possible!',0
-err37: dc.b 'Invalid handle!',0
-err39: dc.b 'Not enough memory!',0
-err40: dc.b 'Invalid block!',0
-err46: dc.b 'Invalid drive!',0
-err47: dc.b 'Disk full!',0
-err48: dc.b 'File corrupt!',0
-err49: dc.b 'No more files!',0
+err1: dc.b 'Not complete!',0
+err3: dc.b 'Not enough memory!',0
+err6: dc.b 'Channel not open!',0
+err7: dc.b 'File not found!',0
+err8: dc.b 'File already exists!',0
+err9: dc.b 'File in use!',0
+err10: dc.b 'End of file!',0
+err11: dc.b 'Disk full!',0
+err12: dc.b 'Bad name!',0
+err13: dc.b 'Transmission error!',0
+err14: dc.b 'Format failed!',0
+err16: dc.b 'Bad or changed medium!',0
+err20: dc.b 'Write protected!',0
+err22: dc.b 'Read or write failed!',0
+err23: dc.b 'File corrupt!',0
 
 ; Headings for catalog.
 
@@ -1088,8 +1072,8 @@ text7: dc.b 'Commander ',0
 text8: dc.b ' not found on this disk',0
 text10: dc.b 'Unknown disk error!',0
 text11: dc.b 'Error: ',0
-text12: dc.b '.CDR',0
-text13: dc.b '*.CDR',0
+text12: dc.b '_cdr',0 ; QL: QDOS file names (NAME_cdr)
+text13: dc.b 'cdr',0
 text14: dc.b 'There are no commanders on this disk',0
 text15: dc.b 'Press any key to continue.',0
 text16: dc.b c_tab,12,c_ink,lgt_blue,'File corrupt!',0

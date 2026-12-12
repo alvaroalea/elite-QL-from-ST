@@ -14,9 +14,13 @@
 
 	include "macros.m68"
 
+	xref qg_mark_addr ; QL
+	xref qg_clear_view ; QL
 	xref text_colour,locate,print_char,text_colour
-	xref locate,display_char,str_copy,circle_trigs,mult_by_320,wait_key
-	xref left_arm,right_arm,monst,random,bitmaps
+	xref locate,display_char,str_copy,circle_trigs,wait_key
+	xref left_arm,right_arm,random,bitmaps
+	xref st_palette,qg_show,qg_draw,qg_draw_on,qg_st_fill,qg_st_line,qg_st_plot ; QL
+	xref qg_ink_word,qg_pair_words,qg_visible,qg_mask_index
 
 * ---- LOCAL CONSTANTS ----
 
@@ -47,6 +51,11 @@ flare: rs.w 1 ; flare bits
 vertex_list1: rs.b node_len*max_vert ; vertex list #1
 vertex_list2: rs.b node_len*max_vert ; vertex list #2
 which_list: rs.l 1 ; ptr: which list to use next
+poly_pat0: rs.w 1 ; QL: stipple word, even QL rows
+poly_pat1: rs.w 1 ; QL: stipple word, odd QL rows
+poly_row: rs.w 1 ; QL: current ST row of the polygon
+poly_lptr: rs.l 1 ; QL: left arm pointer
+poly_rptr: rs.l 1 ; QL: right arm pointer
 
 	q_end_vars graphics
 
@@ -104,35 +113,6 @@ q_graphics_m68_6\@:
 	section text,code
 
 
-* ********************************************************
-* **													**
-* ** DOT_TO_ADDR - CONVERT DOT COORDS TO SCREEN ADDRESS **
-* **													**
-* ********************************************************
-
-* Converts a x,y dot coordinate to a screen address (word aligned).
-
-* Entry: D0 = x coord
-*		 D1 = y coord
-* Exit:  A0 = screen address (word aligned)
-
-* Regs:  D1 and A0 corrupt.
-* Subr:  None
-
-	q_subr dot_to_addr,global
-
-	lea mult_by_320,a0
-	add d1,d1
-	move (a0,d1),d1
-	add d0,d1
-	lsr #1,d1
-	and #$fff8,d1
-	move.l scr_base(a6),a0
-	lea 0(a0,d1),a0
-
-	q_ret
-
-
 * **************************************
 * **								  **
 * ** CLEAR_IMAGE - CLEAR SCREEN IMAGE **
@@ -150,29 +130,14 @@ q_graphics_m68_6\@:
 
 	q_subr clear_image,global
 
-q_graphics_m68_9:
+.wait:
 	tst flyback(a6)
-	beq q_graphics_m68_9
-q_graphics_m68_10:
+	beq .wait
 	clr frame_count(a6) ; clear frame counter
-	move.l scr_base(a6),a0 ; get address of window in screen RAM
-	add #(x_size+x_left)/2+y_top*160,a0
-	move #(x_size/2)+160,a1 ; offset between lines
-	moveq #0,d0 ; clear registers
-	move.l d0,d1
-	move.l d0,d2
-	move.l d0,d3
-	move.l d0,d4
-	move.l d0,d5
-	move.l d0,d6
-	q_loop 1,y_size ; loop for each pixel line
-	movem.l d0-d6,-(a0) ; clear pixel line
-	movem.l d0-d6,-(a0)
-	movem.l d0-d6,-(a0)
-	movem.l d0-d6,-(a0)
-	movem.l d0-d3,-(a0)
-	add a1,a0 ; next pixel line
-	q_next 1
+	move.l a3,-(sp) ; QL: clear the window in the QL buffer
+	lea qg_clear_view,a3
+	jsr qg_draw
+	move.l (sp)+,a3
 	clr.l next_record(a6) ; no objects stored for drawing
 
 	q_ret
@@ -196,9 +161,8 @@ q_graphics_m68_10:
 
 	q_subr swap_screen,global
 
-	move.l scr_base(a6),d0 ; fetch screen address
-	lsr #8,d0 ; set screen address
-	move.l d0,vram_base-1
+	move.l scr_base(a6),d0 ; QL: display the buffer
+	jsr qg_show
 	clr flyback(a6) ; clear flyback flag
 	move.l scr_base(a6),d0 ; swap base pointer
 	move.l flip_screen(a6),d1
@@ -567,7 +531,6 @@ q_graphics_m68_38:
 
 	movem d5-d6,poly_x(a6) ; save parameters
 	st first_point(a6) ; this will be the first point
-	lea edge_masks(pc),a4 ; A4 = ptr: edge masks table
 	clr d5 ; x = 0
 	move d7,d6 ; y = radius
 	add d7,d7 ; d = 3 - 2*radius
@@ -708,9 +671,7 @@ q_graphics_m68_49:
 	neg d1
 	add #y_top+y_max,d1
 	exg d0,d2 ; exchange x coords
-	bsr dot_to_addr ; calculate screen address
-	move.l colour_ptr(a6),a1 ; fetch pointer to colour masks
-	bsr horiz_line ; draw horizontal line
+	bsr horiz_line ; QL: span in ST coordinates (D0..D2, row D1)
 	movem (sp)+,d5-d7 ; restore circle parameters
 
 	q_ret return
@@ -736,241 +697,33 @@ q_graphics_m68_49:
 
 	q_subr block,global
 
-	bsr dot_to_addr ; calculate screen address
-	movem.l d0/d3/d4/a0,-(sp) ; save parameters
-	q_dec d4 ; adjust depth for DBRA
-	asl #3,d5 ; index into colour masks
-	lea colour_masks(pc),a2
-	lea (a2,d5),a2
-	lea edge_masks(pc),a3 ; A3 = ptr: edge masks
-	and #15,d0 ; starting on word edge ?
-; Quelo: 	if <ne> then						no
-	beq q_graphics_m68_57
-	add d0,d3 ; no. pixels left = width-16+bit_pos
-	sub #16,d3
-; Quelo: 		if <cs> then					not a full word wide
-	bcc q_graphics_m68_59
-	add #16,d3 ; get mask for right edge
-	asl #2,d3
-	move.l (a3,d3),d3
-	not.l d3
-	asl #2,d0 ; get mask for middle
-	move.l (a3,d0),d0
-	and.l d3,d0 ; mask out right edge
-	clr d3 ; no more pixels to draw
-	bra.s q_graphics_m68_60
-q_graphics_m68_59:
-	asl #2,d0 ; get plotting mask
-	move.l (a3,d0),d0
-q_graphics_m68_60:
-	bsr mask_column ; draw left edge
-q_graphics_m68_57:
-	move d3,d5 ; calculate no. full words wide
-	lsr #4,d5
-; Quelo: 	if <ne> then						some words
-	beq q_graphics_m68_61
-	movem.l d4/a0,-(sp) ; save depth and addresses
-	and #15,d3 ; adjust no. pixels left to draw
-	q_dec d5 ; adjust counter for DBRA
-	move.l 0(a2),d0 ; get line colour
-	move.l 4(a2),d1
-	q_loop 1 ; loop for each pixel line
-	move.l a0,a1 ; fill words
-	move.w d5,d6
-	q_loop 2
-	move.l d0,(a1)+
-	move.l d1,(a1)+
-	q_next 2,d6
-	lea 160(a0),a0 ; next pixel line
-	q_next 1,d4
-	movem.l (sp)+,d4/a0 ; restore depth and addresses
-	q_inc d5 ; update addresses
-	mulu #8,d5
-	add d5,a0
-	add d5,a1
-q_graphics_m68_61:
-	tst d3 ; any pixels left to draw ?
-; Quelo: 	if <ne> then.s						yes
-	beq.s q_graphics_m68_63
-	asl #2,d3 ; get plotting mask
-	move.l (a3,d3),d0
-	not.l d0
-	bsr mask_column ; draw masked column
-q_graphics_m68_63:
-	movem.l (sp)+,d0/d3/d4/a0 ; restore parameters
-	tst d2 ; dual screen ?
-; Quelo: 	if <ne> then.s						yes
-	beq.s q_graphics_m68_65
-	move.l a0,d2 ; calculate address in the other
-	move.l flip_screen(a6),d7
-	eor.l d7,d2
-	move.l d2,a1
-	bsr blitter ; execute blitter
-q_graphics_m68_65:
-
-	q_ret
-
-
-* **************************************
-* **								  **
-* ** BLITTER - COPY RECTANGULAR BLOCK **
-* **								  **
-* **************************************
-
-* Copies a rectangular area of the screen from one address to another. The
-* blitter is pixel based.
-
-* Entry: D0.W = x coord (0..319)
-*		 D3.W = no. pixels wide
-*		 D4.W = no. pixels deep
-*		 A0.L = source address
-*		 A1.L = destination address
-* Exit:  None
-
-* Regs: D0-D7, A0-A4 corrupt.
-* Subr: BLT_COLUMN
-
-	q_subr blitter,global
-
-	q_dec d4 ; adjust depth for DBRA
-	lea edge_masks(pc),a2 ; A2 = ptr: edge masks
-	and #15,d0 ; starting on word edge ?
-; Quelo: 	if <ne> then						no
-	beq q_graphics_m68_67
-	add d0,d3 ; no. pixels left = width-16+bit_pos
-	sub #16,d3
-; Quelo: 		if <cs> then					not a full word wide
-	bcc q_graphics_m68_69
-	add #16,d3 ; get mask for right edge
-	asl #2,d3
-	move.l (a2,d3),d3
-	not.l d3
-	asl #2,d0 ; get mask for middle
-	move.l (a2,d0),d0
-	and.l d3,d0 ; mask out right edge
-	clr d3 ; no more pixels to draw
-	bra.s q_graphics_m68_70
-q_graphics_m68_69:
-	asl #2,d0 ; get plotting mask
-	move.l (a2,d0),d0
-q_graphics_m68_70:
-	bsr blt_column ; copy a column
-q_graphics_m68_67:
-	move d3,d5 ; calculate no. full words wide
-	lsr #4,d5
-; Quelo: 	if <ne> then						some words
-	beq q_graphics_m68_71
-	movem.l d4/a0/a1,-(sp) ; save depth, width and addresses
-	and #15,d3 ; adjust no. pixels left to draw
-	q_dec d5 ; adjust counter for DBRA
-	q_loop 1 ; loop for each pixel line
-	movem.l a0/a1,-(sp) ; copy data
-	move d5,d6
-	q_loop 2
-	move.l (a0)+,(a1)+
-	move.l (a0)+,(a1)+
-	q_next 2,d6
-	movem.l (sp)+,a0/a1 ; next pixel line
-	lea 160(a0),a0
-	lea 160(a1),a1
-	q_next 1,d4
-	movem.l (sp)+,d4/a0/a1 ; restore width, depth and addresses
-	q_inc d5 ; update addresses
-	mulu #8,d5
-	add d5,a0
-	add d5,a1
-q_graphics_m68_71:
-	tst d3 ; any pixels left to draw ?
-; Quelo: 	if <ne> then.s						yes
-	beq.s q_graphics_m68_73
-	asl #2,d3 ; get plotting mask
-	move.l (a2,d3),d0
-	not.l d0
-	bsr blt_column ; blit a column
-q_graphics_m68_73:
-
-	q_ret
-
-* ***************************************
-* **								   **
-* ** BLT_COLUMN - BLIT A MASKED COLUMN **
-* **								   **
-* ***************************************
-
-* Copies a column of the screen from one address to another with masking.
-
-* Entry: D0 = plot mask
-*		 D4 = depth - 1
-*		 A0 = source screen address
-*		 A1 = destn screen address
-*		 A4 = 160
-* Exit:  A0 = A0+8
-*		 A1 = A1+8
-
-* Regs:  D1/D7/A0-A1 corrupt
-* Subr:  None
-
-	q_subr blt_column
-
-	movem.l a0/a1,-(sp) ; save parameters
-	move.l d0,d1 ; build clear mask
-	not.l d1
-	move d4,d6 ; loop for each pixel line
-	q_loop 1
-	and.l d1,0(a1) ; clear current setting
-	and.l d1,4(a1)
-	move.l 0(a0),d7 ; copy pixels
-	and.l d0,d7
-	or.l d7,0(a1)
-	move.l 4(a0),d7
-	and.l d0,d7
-	or.l d7,4(a1)
-	lea 160(a0),a0 ; next pixel line
-	lea 160(a1),a1
-	q_next 1,d6
-	movem.l (sp)+,a0/a1 ; restore parameters
-	addq #8,a0 ; next column
-	addq #8,a1
-
-	q_ret
-
-
-* ****************************************
-* **									**
-* ** MASK_COLUMN - DRAW A MASKED COLUMN **
-* **									**
-* ****************************************
-
-* Draws a column (16 bits wide) on the screen with masking.
-
-* Entry: D0 = plot mask
-*		 D4 = depth - 1
-*		 A0 = screen address
-*		 A2 = ptr: colour masks
-*		 A4 = 160
-* Exit:  A0 = A0+8
-
-* Regs:  D1/D7/A0 corrupt.
-* Subr:  None
-
-	q_subr mask_column
-
-	move.l d0,d1 ; build clear mask
-	not.l d1
-	move.l a0,a1 ; loop for each pixel line
-	move.w d4,d6
-	q_loop 1
-	and.l d1,0(a1) ; clear current setting
-	and.l d1,4(a1)
-	move.l 0(a2),d7 ; plot pixels
-	and.l d0,d7
-	or.l d7,0(a1)
-	move.l 4(a2),d7
-	and.l d0,d7
-	or.l d7,4(a1)
-	lea 160(a1),a1 ; next pixel line
-	q_next 1,d6
-	addq #8,a0 ; next column
+	movem.l d0-d7/a0/a3/a5,-(sp) ; QL: fill in the QL buffer(s)
+	move.w d2,-(sp) ; dual screen flag
+	move.w d0,d6
+	move.w d5,d0
+	jsr qg_ink_word
+	move.w d0,d7
+	move.w d6,d2 ; x1 = x + width - 1
+	add.w d3,d2
+	subq.w #1,d2
+	move.w d1,d5 ; y1 = y + depth - 1
+	add.w d4,d5
+	subq.w #1,d5
+	move.w d7,d3
+	move.w d7,d4
+	moveq #0,d7
+	move.w d6,d0
+	lea qg_st_fill,a3
+	jsr qg_draw
+	tst.w (sp)+ ; also on the other screen ?
+	beq.s .done
+	move.l scr_base(a6),-(sp)
+	move.l flip_screen(a6),d6
+	eor.l d6,(sp)
+	move.l (sp)+,a5
+	jsr qg_draw_on
+.done:
+	movem.l (sp)+,d0-d7/a0/a3/a5
 
 	q_ret
 
@@ -995,109 +748,22 @@ q_graphics_m68_73:
 
 	q_subr xor,global
 
-	bsr dot_to_addr ; calculate screen address
-	q_dec d3 ; adjust depth for DBRA
-	move.l colour_ptr(a6),a1 ; A1 = ptr: colour mask
-	lea edge_masks(pc),a2 ; A2 = ptr: edge masks
-	and #15,d0 ; starting on word edge ?
-; Quelo: 	if <ne> then						no
-	beq q_graphics_m68_75
-	add d0,d2 ; no. pixels left = width-16+bit_pos
-	sub #16,d2
-; Quelo: 		if <cs> then					not a full word wide
-	bcc q_graphics_m68_77
-	add #16,d2 ; get mask for right edge
-	asl #2,d2
-	move.l (a2,d2),d2
-	not.l d2
-	asl #2,d0 ; get mask for middle
-	move.l (a2,d0),d0
-	and.l d2,d0 ; mask out right edge
-	clr d2 ; no more pixels to draw
-	bra.s q_graphics_m68_78
-q_graphics_m68_77:
-	asl #2,d0 ; get mask
-	move.l (a2,d0),d0
-q_graphics_m68_78:
-	bsr inv_column ; invert a column
-q_graphics_m68_75:
-	move d2,d5 ; calculate no. full words wide
-	lsr #4,d5
-; Quelo: 	if <ne> then						some words
-	beq q_graphics_m68_79
-	movem.l d3/a0,-(sp) ; save depth and screen address
-	and #15,d2 ; adjust no. pixels left to draw
-	q_dec d5 ; adjust counter for DBRA
-	q_loop 1 ; loop for each pixel line
-	q_push.l a0 ; save screen address
-	move d5,d6 ; loop for each 16 bit word
-	q_loop 2
-	move 0(a1),d0 ; XOR each plane
-	eor d0,(a0)+
-	move 2(a1),d0
-	eor d0,(a0)+
-	move 4(a1),d0
-	eor d0,(a0)+
-	move 6(a1),d0
-	eor d0,(a0)+
-	q_next 2,d6 ; next word
-	q_pop.l a0 ; next pixel line
-	lea 160(a0),a0
-	q_next 1,d3
-	movem.l (sp)+,d3/a0 ; restore depth and screen address
-	q_inc d5 ; update addresses
-	mulu #8,d5
-	add d5,a0
-q_graphics_m68_79:
-	tst d2 ; any pixels left to draw ?
-; Quelo: 	if <ne> then.s						yes
-	beq.s q_graphics_m68_81
-	asl #2,d2 ; get column mask
-	move.l (a2,d2),d0
-	not.l d0
-	bsr inv_column ; invert a column
-q_graphics_m68_81:
-
-	q_ret
-
-
-* *****************************************
-* **									 **
-* ** INV_COLUMN - INVERT A MASKED COLUMN **
-* **									 **
-* *****************************************
-
-* Inverts a masked column of the screen
-
-* Entry: D0 = mask, e.g. %000111100000000
-*		 D3 = depth - 1
-*		 A0 = screen address
-* Exit:  A0 = A0+8
-
-* Regs:  D1/D7/A0 corrupt
-* Subr:  None
-
-	q_subr inv_column
-
-	q_push.l a0 ; save screen address
-	move d3,d7 ; loop for each pixel line
-	q_loop 1
-	move 0(a1),d1 ; XOR planes
-	and d0,d1
-	eor d1,(a0)+
-	move 2(a1),d1
-	and d0,d1
-	eor d1,(a0)+
-	move 4(a1),d1
-	and d0,d1
-	eor d1,(a0)+
-	move 6(a1),d1
-	and d0,d1
-	eor d1,(a0)+
-	lea 160-8(a0),a0 ; next pixel line
-	q_next 1
-	q_pop.l a0 ; restore screen address
-	addq #8,a0 ; next column
+	movem.l d0-d7/a3,-(sp) ; QL: XOR in the QL buffer
+	move.w d0,d6
+	bsr cur_word
+	move.w d0,d7
+	move.w d1,d5 ; y1 = y + depth - 1
+	add.w d3,d5
+	subq.w #1,d5
+	add.w d6,d2 ; x1 = x + width - 1
+	subq.w #1,d2
+	move.w d7,d3
+	move.w d7,d4
+	moveq #1,d7
+	move.w d6,d0
+	lea qg_st_fill,a3
+	jsr qg_draw
+	movem.l (sp)+,d0-d7/a3
 
 	q_ret
 
@@ -1143,24 +809,26 @@ q_graphics_m68_81:
 
 	q_subr plotxy,global
 
-	bsr dot_to_addr ; get screen address
-	and #15,d0 ; index into bit masks
-	asl #2,d0
-	lea bit_masks(pc),a1
-	move.l (a1,d0),d0 ; fetch bit mask
-	move.l d0,d1 ; build clear mask
-	not.l d1
-	move.l colour_ptr(a6),a1 ; fetch pointer to colour masks
-	and.l d1,(a0) ; clear current plane #0 and #1
-	move.l (a1)+,d2 ; plot pixel in plane #0 and #1
-	and.l d0,d2
-	or.l d2,(a0)+
-	and.l d1,(a0) ; clear current plane #2 and #3
-	move.l (a1),d2 ; plot pixel in plane #2 and #3
-	and.l d0,d2
-	or.l d2,(a0)
+	movem.l d3/a3,-(sp) ; QL: plot in the QL buffer
+	move.w d0,-(sp)
+	bsr cur_word
+	move.w d0,d3
+	move.w (sp)+,d0
+	lea qg_st_plot,a3
+	jsr qg_draw
+	movem.l (sp)+,d3/a3
 
 	q_ret
+
+* QL: solid Mode 8 word of the current colour (COLOUR_PTR).
+* Exit: D0.W = word. Regs: A0 corrupt.
+
+cur_word:
+	move.l d1,-(sp)
+	move.l colour_ptr(a6),a0
+	jsr qg_mask_index
+	move.l (sp)+,d1
+	jmp qg_ink_word
 
 
 * **********************
@@ -1181,155 +849,14 @@ q_graphics_m68_81:
 
 	q_subr line,global
 
-	move.l colour_ptr(a6),a1 ; get pointer to colour masks
-	cmp d1,d3 ; horizontal line ?
-; Quelo: 	if <eq> then.s						yes
-	bne.s q_graphics_m68_83
-; Quelo: 		if d0 <hi> d2 then.s			make D0 x coord of left end
-	cmp d2,d0
-	bls.s q_graphics_m68_85
-	exg d0,d2
-q_graphics_m68_85:
-	jsr dot_to_addr ; calculate screen address
-	bra horiz_line ; draw horizontal line
-q_graphics_m68_83:
-	cmp d0,d2 ; vertical line ?
-	beq vert_line ; draw vertical line
-; Quelo: 	if d3 <lo> d1 then.s				make (D0,D1) lowest point
-	cmp d1,d3
-	bhs.s q_graphics_m68_87
-	exg d0,d2
-	exg d1,d3
-q_graphics_m68_87:
-	move #1,d4 ; assume drawing left to right
-	sub d0,d2 ; calculate x difference
-; Quelo: 	if <cs> then.s
-	bcc.s q_graphics_m68_89
-	neg d2
-	neg d4
-q_graphics_m68_89:
-	sub d1,d3 ; calculate y difference
-	bsr dot_to_addr ; get screen address
-	and #15,d0 ; get bit mask
-	asl #2,d0
-	lea bit_masks(pc),a3
-	move.l (a3,d0),d0
-; Quelo: 	if d2 <hs> d3 then					if x diff >= y diff
-	cmp d3,d2
-	blo q_graphics_m68_91
-	move d2,d1 ; initialise error count
-	lsr #1,d1
-	move d2,d6 ; loop for each pixel
-	tst d4 ; drawing left to right ?
-; Quelo: 		if <pl> then.s					yes
-	bmi.s q_graphics_m68_93
-	q_loop 1
-	not.l d0 ; mask out current setting
-	and.l d0,0(a0)
-	and.l d0,4(a0)
-	not.l d0 ; plot pixel
-	move.l d0,d5
-	and.l 0(a1),d5
-	or.l d5,0(a0)
-	move.l d0,d5
-	and.l 4(a1),d5
-	or.l d5,4(a0)
-	ror.l #1,d0 ; rotate mask right
-; Quelo: 				if <cs> then.s			carry, move to new word
-	bcc.s q_graphics_m68_95
-	addq #8,a0
-q_graphics_m68_95:
-	sub d3,d1 ; trial subtract
-; Quelo: 				if <cs> then.s			failed
-	bcc.s q_graphics_m68_97
-	add d2,d1 ; add x difference
-	lea 160(a0),a0 ; move down a line
-q_graphics_m68_97:
-	q_next 1,d6 ; next point
-	bra.s q_graphics_m68_94
-q_graphics_m68_93:
-	q_loop 1
-	not.l d0 ; mask out current setting
-	and.l d0,0(a0)
-	and.l d0,4(a0)
-	not.l d0 ; plot pixel
-	move.l d0,d5
-	and.l 0(a1),d5
-	or.l d5,0(a0)
-	move.l d0,d5
-	and.l 4(a1),d5
-	or.l d5,4(a0)
-	rol.l #1,d0 ; rotate mask left
-; Quelo: 				if <cs> then.s			carry, move to new word
-	bcc.s q_graphics_m68_99
-	subq #8,a0
-q_graphics_m68_99:
-	sub d3,d1 ; trial subtract
-; Quelo: 				if <cs> then.s			failed
-	bcc.s q_graphics_m68_101
-	add d2,d1 ; add x difference
-	lea 160(a0),a0 ; move down a line
-q_graphics_m68_101:
-	q_next 1,d6 ; next point
-q_graphics_m68_94:
-	bra.s q_graphics_m68_92
-q_graphics_m68_91:
-	move d3,d1 ; initialise error count
-	lsr #1,d1
-	move d3,d6 ; loop for each pixel
-	tst d4 ; drawing left to right ?
-; Quelo: 		if <pl> then.s					yes
-	bmi.s q_graphics_m68_103
-	q_loop 1 ; loop for each pixel
-	not.l d0 ; mask out current setting
-	and.l d0,0(a0)
-	and.l d0,4(a0)
-	not.l d0 ; plot pixel
-	move.l d0,d5
-	and.l 0(a1),d5
-	or.l d5,0(a0)
-	move.l d0,d5
-	and.l 4(a1),d5
-	or.l d5,4(a0)
-	lea 160(a0),a0 ; move down a line
-	sub d2,d1 ; trial subtract
-; Quelo: 				if <cs> then.s			failed
-	bcc.s q_graphics_m68_105
-	add d3,d1 ; add y difference
-	ror.l #1,d0 ; rotate mask right
-; Quelo: 					if <cs> then.s		carry, move to new word
-	bcc.s q_graphics_m68_107
-	addq #8,a0
-q_graphics_m68_107:
-q_graphics_m68_105:
-	q_next 1,d6 ; next pixel
-	bra.s q_graphics_m68_104
-q_graphics_m68_103:
-	q_loop 1 ; loop for each pixel
-	not.l d0 ; mask out current setting
-	and.l d0,0(a0)
-	and.l d0,4(a0)
-	not.l d0 ; plot pixel
-	move.l d0,d5
-	and.l 0(a1),d5
-	or.l d5,0(a0)
-	move.l d0,d5
-	and.l 4(a1),d5
-	or.l d5,4(a0)
-	lea 160(a0),a0 ; move down a line
-	sub d2,d1 ; trial subtract
-; Quelo: 				if <cs> then.s			failed
-	bcc.s q_graphics_m68_109
-	add d3,d1 ; add y difference
-	rol.l #1,d0 ; rotate mask left
-; Quelo: 					if <cs> then.s		carry, move to new word
-	bcc.s q_graphics_m68_111
-	subq #8,a0
-q_graphics_m68_111:
-q_graphics_m68_109:
-	q_next 1,d6 ; next pixel
-q_graphics_m68_104:
-q_graphics_m68_92:
+	movem.l d4/a3,-(sp) ; QL: Bresenham in QL coordinates
+	move.w d0,-(sp)
+	bsr cur_word
+	move.w d0,d4
+	move.w (sp)+,d0
+	lea qg_st_line,a3
+	jsr qg_draw
+	movem.l (sp)+,d4/a3
 
 	q_ret
 
@@ -1350,125 +877,26 @@ q_graphics_m68_92:
 * Regs: D0-D6, A0 and A2 corrupt.
 * Subr: DOT_TO_ADDR, MASK_PLOT
 
+* QL: new entry - D0 = x left, D1 = y, D2 = x right (ST coords), current
+* colour. Regs: all preserved.
+
 	q_subr horiz_line,global
 
-	sub d0,d2 ; calculate width in pixels
-	q_inc d2
-	lea edge_masks(pc),a2 ; A2 = ptr: edge masks
-	and #15,d0 ; starting on word edge ?
-; Quelo: 	if <ne> then						no
-	beq q_graphics_m68_113
-	add d0,d2 ; no. pixels left = width-16+bit_pos
-	sub #16,d2
-; Quelo: 		if <cs> then					not a full word wide
-	bcc q_graphics_m68_115
-	add #16,d2 ; get mask for right edge
-	asl #2,d2
-	move.l (a2,d2),d2
-	not.l d2
-	asl #2,d0 ; get mask for middle
-	move.l (a2,d0),d0
-	and.l d2,d0 ; mask out right edge
-	bra mask_plot ; plot pixels and edit
-q_graphics_m68_115:
-	asl #2,d0 ; get plotting mask
-	move.l (a2,d0),d0
-	bsr mask_plot ; plot pixels
-q_graphics_m68_113:
-	move d2,d5 ; calculate no. full words wide
-	lsr #4,d5
-; Quelo: 	if <ne> then						some words
-	beq q_graphics_m68_117
-	and #15,d2 ; adjust no. pixels left to draw
-	q_dec d5 ; adjust counter for DBRA
-	move.l 0(a1),d0 ; get line colour
-	move.l 4(a1),d1
-	q_loop 1 ; fill words
-	move.l d0,(a0)+
-	move.l d1,(a0)+
-	q_next 1,d5
-q_graphics_m68_117:
-	tst d2 ; any pixels left to draw ?
-	q_ret eq ; no, return
-	asl #2,d2 ; get plotting mask
-	move.l (a2,d2),d0
-	not.l d0
-	bra mask_plot ; plot pixels
-
-
-* **************************************
-* **								  **
-* ** VERT_LINE - DRAW A VECTICAL LINE **
-* **								  **
-* **************************************
-
-* Draws a vertical line between two points.
-
-* Entry: D0 = x coord
-*		 D1 = y coord of end #1
-*		 D3 = y coord of end #2
-* Exit:  None
-
-* Regs: D0-D5,A0-A2 corrupt.
-* Subr: DOT_TO_ADDR
-
-	q_subr vert_line
-
-; Quelo: 	if d1 <hi> d3 then.s				make D1 y coord of top end
-	cmp d3,d1
-	bls.s q_graphics_m68_119
-	exg d1,d3
-q_graphics_m68_119:
-	sub d1,d3 ; calculate depth in pixels
-	jsr dot_to_addr ; calculate screen address
-	lea bit_masks(pc),a2 ; determine bit mask, e.g. $80008000
-	and #15,d0
-	asl #2,d0
-	move.l (a2,d0),d0
-	move.l (a1)+,d4 ; build colour plotting masks
-	and.l d0,d4
-	move.l (a1)+,d5
-	and.l d0,d5
-	not.l d0 ; clear settings mask
-	q_loop 1 ; loop for each pixel line
-	and.l d0,(a0) ; plot pixels
-	or.l d4,(a0)+
-	and.l d0,(a0)
-	or.l d5,(a0)+
-	lea 160-8(a0),a0 ; next line
-	q_next 1,d3
-
-	q_ret
-
-
-* ***************************************
-* **								   **
-* ** MASK_PLOT - PLOT PIXELS WITH MASK **
-* **								   **
-* ***************************************
-
-* Plots a series of pixels using a mask.
-
-* Entry: D0.L = plotting mask, e.g $80008000
-*		 A0.L = ptr: screen address
-*		 A1.L = ptr: colour masks
-* Exit:  None
-
-* Regs: D1,D5 and A0 corrupt.
-* Subr: ?
-
-	q_subr mask_plot
-
-	move.l d0,d1 ; build clear mask
-	not.l d1
-	and.l d1,(a0) ; plot pixels in planes #0 and #1
-	move.l d0,d5
-	and.l 0(a1),d5
-	or.l d5,(a0)+
-	and.l d1,(a0) ; plot pixels in planes #2 and #3
-	move.l d0,d5
-	and.l 4(a1),d5
-	or.l d5,(a0)+
+	movem.l d0-d5/d7/a3,-(sp)
+	cmp.w d0,d2
+	bge.s .ordered
+	exg d0,d2
+.ordered:
+	move.w d0,-(sp)
+	bsr cur_word
+	move.w d0,d3
+	move.w d0,d4
+	move.w (sp)+,d0
+	move.w d1,d5
+	moveq #0,d7
+	lea qg_st_fill,a3
+	jsr qg_draw
+	movem.l (sp)+,d0-d5/d7/a3
 
 	q_ret
 
@@ -1525,7 +953,7 @@ q_graphics_m68_122:
 
 	q_subr blank_screen,global
 
-	lea palette,a0 ; point to start of palette
+	lea st_palette,a0 ; QL: palette shadow
 	q_loop 1,16 ; set all inks to black
 	clr (a0)+
 	q_next 1
@@ -1719,45 +1147,54 @@ q_graphics_m68_146:
 	cmp bottom_y(a6),d0
 	blt q_graphics_m68_139
 q_graphics_m68_140:
-	move top_y(a6),d7 ; fetch start y coordinate
-	clr offset(a6) ; assume even line
-	btst #0,d7 ; corrent ?
-; Quelo: 	if <ne> then.s						no
-	beq.s q_graphics_m68_153
-	move #8,offset(a6)
-q_graphics_m68_153:
-	move d7,d0 ; calculate start line screen address
-	mulu #160,d0
-	add.l scr_base(a6),d0
-	move.l d0,line_addr(a6)
-	lea left_arm,a3 ; start of x coordinate data
-	lea right_arm,a4
-q_graphics_m68_155:
-	move (a3)+,d0 ; fetch left x coord
-	move (a4)+,d2 ; fetch right x coord
-; Quelo: 		if d0 <hi> d2 then.s			make sure about the above
-	cmp d2,d0
-	bls.s q_graphics_m68_157
-	exg d0,d2
-q_graphics_m68_157:
-	move d0,d1 ; calculate screen address
-	lsr #1,d1
-	and #$7ff8,d1
-	ext.l d1
-	add.l line_addr(a6),d1
-	move.l d1,a0
-	move.l colour_ptr(a6),a1 ; get pointer to colour data
-	move offset(a6),d1
-	lea (a1,d1),a1
-	bsr horiz_line ; draw horizontal line
-	add #160,line_addr+2(a6) ; next line
-	eor #8,offset(a6)
-	q_inc d7
-	cmp bottom_y(a6),d7
-	bls q_graphics_m68_155
-q_graphics_m68_156:
-
+	move.l a3,-(sp) ; QL: draw the spans in the QL buffer(s)
+	lea poly_spans,a3
+	jsr qg_draw
+	move.l (sp)+,a3
 	q_ret return
+
+
+* QL: span loop of SOLID_POLYGON. ST row TOP_Y..BOTTOM_Y, x limits in
+* LEFT_ARM/RIGHT_ARM, the even/odd line colours of COLOUR_PTR as a QL
+* checkerboard. A4 = buffer.
+
+poly_spans:
+	move.l colour_ptr(a6),a0 ; even and odd line colours
+	jsr qg_mask_index
+	move.w d0,-(sp)
+	addq.l #8,a0
+	jsr qg_mask_index
+	move.w d0,d1
+	move.w (sp)+,d0
+	jsr qg_pair_words
+	move.w d3,poly_pat0(a6)
+	move.w d4,poly_pat1(a6)
+	move.w top_y(a6),poly_row(a6)
+	move.l #left_arm,poly_lptr(a6)
+	move.l #right_arm,poly_rptr(a6)
+.loop:
+	move.l poly_lptr(a6),a0
+	move.w (a0)+,d0 ; left x
+	move.l a0,poly_lptr(a6)
+	move.l poly_rptr(a6),a0
+	move.w (a0)+,d2 ; right x
+	move.l a0,poly_rptr(a6)
+	cmp.w d2,d0
+	bls.s .ordered
+	exg d0,d2
+.ordered:
+	move.w poly_row(a6),d1
+	move.w d1,d5
+	move.w poly_pat0(a6),d3
+	move.w poly_pat1(a6),d4
+	moveq #0,d7
+	jsr qg_st_fill
+	move.w poly_row(a6),d0
+	addq.w #1,d0
+	move.w d0,poly_row(a6)
+	cmp.w bottom_y(a6),d0
+	bls.s .loop
+	rts
 
 
 * ********************************************************
@@ -2115,56 +1552,44 @@ q_graphics_m68_177:
 
 	q_subr draw_screen,global
 
-	cmp.b #$80,(a0) ; make sure it's a Degas screen
-	q_ret ne ; no, ignore draw
-	lea 34(a0),a0 ; start of compacted data
-	clr d0 ; pixel line = 0
-	clr d1 ; plane = 0
-	clr d2 ; byte = 0
-	moveq #1,d3 ; step = 1
-q_graphics_m68_179:
-	move.b (a0)+,d4 ; fetch next byte
-; Quelo: 		if <pl> then.s					positive, copy bytes
-	bmi.s q_graphics_m68_181
-	ext d4
-	add d4,d2
-	q_loop 1
-	move.b (a0)+,(a1)
-	lea (a1,d3),a1
-	eor #6,d3
-	q_next 1,d4
-	bra.s q_graphics_m68_182
-q_graphics_m68_181:
-	neg.b d4 ; copy duplicated bytes
-	ext d4
-	add d4,d2
-	move.b (a0)+,d5
-	q_loop 1
-	move.b d5,(a1)
-	lea (a1,d3),a1
-	eor #6,d3
-	q_next 1,d4
-q_graphics_m68_182:
-	q_inc d2
-	cmp #40,d2 ; reached end of line ?
-; Quelo: 		if <eq> then.s					yes
-	bne.s q_graphics_m68_183
-	clr d2 ; move to next plane
-	lea -160+2(a1),a1
-	q_inc d1
-	cmp #4,d1 ; next pixel line ?
-; Quelo: 			if <eq> then.s				yes
-	bne.s q_graphics_m68_185
-	clr d1 ; move to next pixel line
-	lea 160-8(a1),a1
-	q_inc d0
-q_graphics_m68_185:
-q_graphics_m68_183:
-	cmp #200,d0
-	bne q_graphics_m68_179
-q_graphics_m68_180:
+* QL: the screens are converted by tools/qlassets.py: $80 'Q', the original
+* palette (16 words), then the Mode 8 screen compressed with PackBits.
 
-	q_ret return
+	cmp.b #$80,(a0) ; make sure it's a converted screen
+	q_ret ne ; no, ignore draw
+	cmp.b #'Q',1(a0)
+	q_ret ne
+	movem.l d0/a0,-(sp) ; QL: the whole buffer changed
+	move.l a1,a0
+	move.l #32768,d0
+	jsr qg_mark_addr
+	movem.l (sp)+,d0/a0
+	move.l a1,-(sp) ; keep the destination buffer
+	lea 34(a0),a0 ; start of compressed data
+	move.l a1,a2 ; end of the buffer
+	add.l #32768,a2
+.next:
+	cmp.l a2,a1
+	bhs.s .done
+	moveq #0,d0
+	move.b (a0)+,d0
+	bmi.s .run
+.literal:
+	move.b (a0)+,(a1)+ ; n+1 bytes copied
+	dbra d0,.literal
+	bra.s .next
+.run:
+	neg.b d0 ; 1-n copies of the next byte
+	move.b (a0)+,d1
+.repeat:
+	move.b d1,(a1)+
+	dbra d0,.repeat
+	bra.s .next
+.done:
+	move.l (sp)+,d0 ; on display ? show it again
+	cmp.l qg_visible,d0
+	q_ret ne
+	jmp qg_show
 
 
 * *******************************************
@@ -2192,27 +1617,6 @@ q_graphics_m68_180:
 
 * **** LOCAL DATA ****
 
-* Bit masks for pixel plotting.
-
-	q_global bit_masks
-
-	dc.l $80008000 ; * Pixel 0
-	dc.l $40004000 ; * Pixel 1
-	dc.l $20002000 ; * Pixel 2
-	dc.l $10001000 ; * Pixel 3
-	dc.l $08000800 ; * Pixel 4
-	dc.l $04000400 ; * Pixel 5
-	dc.l $02000200 ; * Pixel 6
-	dc.l $01000100 ; * Pixel 7
-	dc.l $00800080 ; * Pixel 8
-	dc.l $00400040 ; * Pixel 9
-	dc.l $00200020 ; * Pixel A
-	dc.l $00100010 ; * Pixel B
-	dc.l $00080008 ; * Pixel C
-	dc.l $00040004 ; * Pixel D
-	dc.l $00020002 ; * Pixel E
-	dc.l $00010001 ; * Pixel F
-
 * Line colour masks (four and sixteen colour).
 
 	q_global colour_masks
@@ -2233,27 +1637,6 @@ q_graphics_m68_180:
 	dc.l $ffff0000,$ffffffff ; Col #D
 	dc.l $0000ffff,$ffffffff ; Col #E
 	dc.l $ffffffff,$ffffffff ; Col #F
-
-* Edge masks for horizontal line.
-
-edge_masks:
-
-	dc.l %11111111111111111111111111111111
-	dc.l %01111111111111110111111111111111
-	dc.l %00111111111111110011111111111111
-	dc.l %00011111111111110001111111111111
-	dc.l %00001111111111110000111111111111
-	dc.l %00000111111111110000011111111111
-	dc.l %00000011111111110000001111111111
-	dc.l %00000001111111110000000111111111
-	dc.l %00000000111111110000000011111111
-	dc.l %00000000011111110000000001111111
-	dc.l %00000000001111110000000000111111
-	dc.l %00000000000111110000000000011111
-	dc.l %00000000000011110000000000001111
-	dc.l %00000000000001110000000000000111
-	dc.l %00000000000000110000000000000011
-	dc.l %00000000000000010000000000000001
 
 * List of bits and intersection routines for clipping.
 

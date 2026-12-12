@@ -19,13 +19,15 @@
 
 	include "macros.m68"
 
+	xref ql_set_palette ; QL
+
 	xref front_view,create_object,orthogonal,clear_image,get_range,start_tune
 	xref draw_object,draw_all,swap_screen,local_x_rotate,fx,move,wait
 	xref local_z_rotate,wait_key,clear_objects,alloc_object,do_logic
 	xref disp_message,text_blatt,copy_object,move,read_key,remove_objects
 	xref flush_keyboard,rand,flash_message,update_inst,flash_message
 	xref draw_sight,disp_debug,reset_system,block,remove_radar,instruments
-	xref find_nodes,monst,logo,draw_screen,swap_screen,blue_danube
+	xref find_nodes,logo,draw_screen,swap_screen,blue_danube
 
 ; ---- LOCAL CONSTANTS ----
 
@@ -1408,8 +1410,8 @@ q_effects_m68_88:
 	move.l scr_base(a6),a1
 	jsr draw_screen
 	jsr swap_screen
-	pea logo+2 ; define palette
-	q_ext_bios setpalette,6
+	lea logo+2,a0 ; define palette
+	jsr ql_set_palette ; QL: XBIOS Setpalette
 	move #2,cycle_type(a6) ; strobe colours
 	jsr flush_keyboard ; wait for key press
 q_effects_m68_93:

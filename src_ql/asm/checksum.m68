@@ -12,6 +12,8 @@
 
 	include "macros.m68"
 
+	xref ql_set_palette ; QL
+
 	xref checksum_start,checksum_end,disp_debug,shut_down,cockpit
 
 	q_module checksum
@@ -64,8 +66,8 @@ checksum_expected:
 	move d0,ok_checksum(a6) ; fudge checksum
 	endc
 	ifne calc_checksum
-	pea cockpit+2 ; setup palette
-	q_ext_bios setpalette,6
+	lea cockpit+2,a0 ; setup palette
+	jsr ql_set_palette ; QL: XBIOS Setpalette
 	jsr disp_debug ; display checksum
 q_checksum_m68_3:
 	bra q_checksum_m68_3

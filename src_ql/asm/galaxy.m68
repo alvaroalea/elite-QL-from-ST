@@ -20,9 +20,11 @@
 
 	include "macros.m68"
 
+	xref qg_mapx,qg_mapy,qg_draw,qg_ink_word,qg_st_plot_free ; QL
+	xref qg_mark_addr,locate ; QL
 	xref getrandx,tokens,product_table,invert_icon,prepare_text,str_copy,block
-	xref build_number,print_centre,set_colour,plotxy,bit_masks
-	xref draw_sprite,print_string,dot_to_addr,colour_masks,line,build_sprite
+	xref build_number,print_centre,set_colour,plotxy
+	xref draw_sprite,print_string,colour_masks,line,build_sprite
 	xref str_len,text_colour,clear_input,fuel_distance,print_number,fx,rand
 	xref input_line,str_compare,buy_cargo,sell_cargo,wait_key,data,hold_clock
 	xref equip_ship,init_cursor,hide_cursor,status,data,restore_cursor
@@ -693,7 +695,12 @@ q_galaxy_m68_22:
 	eor.l d7,d0
 	move.l d0,scr_base(a6)
 	move.l d0,a0 ; clear VRAM
-	q_loop 1,32000/4
+	movem.l d0/a0,-(sp) ; QL: the whole buffer changed
+	move.l d0,a0
+	move.l #32768,d0
+	jsr qg_mark_addr
+	movem.l (sp)+,d0/a0
+	q_loop 1,32768/4 ; QL: whole Mode 8 screen (ST: 32000)
 	clr.l (a0)+
 	q_next 1
 	clr d3 ; x = 0
@@ -741,30 +748,7 @@ q_galaxy_m68_24:
 	q_dec d1
 	lsr #4,d1
 	q_inc d1
-	move.l scr_base(a6),a0 ; source = screen base
-	lea 16000(a0),a1 ; destn  = screen base + 16000
-	move.l a1,data_ptr(a4) ; set sprite data pointer
-	move d1,(a1)+ ; store width and depth
-	move d0,(a1)+
-	q_dec d0 ; adjust counts for DBRA
-	q_dec d1
-	q_loop 1 ; loop for each pixel line
-	q_push.l a0 ; save source screen ptr
-	move d1,d7 ; loop for each word
-	q_loop 2
-	move 0(a0),d2 ; build mask
-	or 2(a0),d2
-	or 4(a0),d2
-	or 6(a0),d2
-	not d2
-	move d2,(a1)+ ; store mask
-	q_loop 3,d6,4 ; store four planes
-	move (a0)+,(a1)+
-	q_next 3,d6
-	q_next 2 ; next word
-	q_pop.l a0 ; next pixel line
-	add #160,a0
-	q_next 1,d0
+	jsr build_sprite ; QL: Mode 8 bitmap from the top left of the buffer
 	tst witch_space(a6) ; witch space ?
 ; Quelo: 	if <eq> then.s						no
 	bne.s q_galaxy_m68_27
@@ -1062,29 +1046,17 @@ q_galaxy_m68_58:
 
 	q_subr l_circle_plot
 
+	movem.l d3/a3,-(sp) ; QL: white pixel unless something is there
 	add #middle_x,d0 ; centre coords
 	add #middle_y,d1
-	bsr dot_to_addr ; get screen address
-	and #15,d0 ; get plot bit mask
-	asl #2,d0
-	lea bit_masks(pc),a1
-	move.l (a1,d0),d0
-	move.l 0(a0),d2 ; pixel already plotted ?
-	or.l 4(a0),d2
-	and.l d0,d2
-	q_ret ne ; yes, return
-	move.l d0,d1 ; build clear mask
-	not.l d1
-	lea colour_masks(pc),a1 ; index into colour line masks
-	lea white*8(a1),a1
-	and.l d1,(a0) ; clear current plane #0 and #1
-	move.l (a1)+,d2 ; plot pixel in plane #0 and #1
-	and.l d0,d2
-	or.l d2,(a0)+
-	and.l d1,(a0) ; clear current plane #2 and #3
-	move.l (a1),d2 ; plot pixel in plane #2 and #3
-	and.l d0,d2
-	or.l d2,(a0)
+	move.l d0,-(sp)
+	moveq #white,d0
+	jsr qg_ink_word
+	move.w d0,d3
+	move.l (sp)+,d0
+	lea qg_st_plot_free,a3
+	jsr qg_draw
+	movem.l (sp)+,d3/a3
 
 	q_ret
 
@@ -1255,37 +1227,49 @@ q_galaxy_m68_62:
 	addq #7,d3
 	cmp #text_bottom,d3
 	bgt try_next ; yes
-	jsr dot_to_addr ; calculate screen address (byte)
-	moveq #1,d3
-	btst #3,d0
-; Quelo: 		if <ne> then.s
-	beq.s q_galaxy_m68_65
-	q_inc a0
-	moveq #7,d3
-q_galaxy_m68_65:
-	lsr #3,d2 ; calculate width in bytes
-	q_dec d2
-	q_loop 2,8 ; loop for each pixel line
-	movem.l d2/d3/a0,-(sp) ; save base screen address
-	q_loop 3
-	move.b 0(a0),d0 ; all black ?
-	or.b 2(a0),d0
-	or.b 4(a0),d0
-	or.b 6(a0),d0
-; Quelo: 				if <ne> then.s			no
-	beq.s q_galaxy_m68_67
-	add.l #3*4,sp ; forget stacked parameters
+	movem.l d0-d2,-(sp) ; QL: is the area free (black) in the QL buffer ?
+	jsr qg_mapx ; D4/D5 = word columns, D6..D3 = QL rows
+	move d0,d4
+	lsr #2,d4
+	move.w 2(sp),d0
+	add.w 10(sp),d0
+	jsr qg_mapx
+	subq #1,d0
+	move d0,d5
+	lsr #2,d5
+	move.w 6(sp),d1
+	jsr qg_mapy
+	move d1,d6
+	move.w 6(sp),d1
+	addq #8,d1
+	jsr qg_mapy
+	subq #1,d1
+	move d1,d3
+	move.l scr_base(a6),a1
+q_galaxy_m68_ql1:
+	move d6,d0 ; row address
+	lsl #7,d0
+	lea (a1,d0.w),a2
+	move d4,d0
+	add d0,d0
+	add d0,a2
+	move d5,d0
+	sub d4,d0
+q_galaxy_m68_ql2:
+	tst.w (a2)+ ; all black ?
+	bne.s q_galaxy_m68_ql3
+	dbra d0,q_galaxy_m68_ql2
+	addq #1,d6
+	cmp d3,d6
+	ble.s q_galaxy_m68_ql1
+	movem.l (sp)+,d0-d2 ; free: position the text there
+	lsr #3,d0
+	jsr locate
+	bra.s q_galaxy_m68_ql4
+q_galaxy_m68_ql3:
+	movem.l (sp)+,d0-d2 ; not free
 	bra try_next ; try next angle
-q_galaxy_m68_67:
-	add d3,a0
-	eor #7^1,d3
-	q_next 3,d2
-	movem.l (sp)+,d2/d3/a0 ; next pixel line
-	add #160,a0
-	q_next 2
-	sub #160*8,a0 ; position cursor
-	move.l a0,text_addr(a6)
-	clr column(a6)
+q_galaxy_m68_ql4:
 	move cplanet+tech(a6),d0 ; set text colour using tech level
 	q_dec d0
 	bclr #0,d0

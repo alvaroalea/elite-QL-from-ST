@@ -15,7 +15,7 @@
 
 	include "macros.m68"
 
-	xref random,rand,sqrt,fx,set_colour,plotxy,monst,dust_cos,dust_sin
+	xref random,rand,sqrt,fx,set_colour,plotxy,dust_cos,dust_sin
 
 * ---- LOCAL CONSTANTS ----
 

@@ -12,28 +12,12 @@
 
 	include "macros.m68"
 
-	xref text_colour,locate,print_char,elite,check_docked,clear_input
+	xref text_colour,locate,print_char,check_docked,clear_input
 	xref check_docked,print_string,fx,wait_key,hold_clock,prepare_text
 	xref locate,text_colour,wait_key,print_string,fx,vars,print_centre
 	xref input_line,save_state,restore_state,status
 
-* ---- LOCAL CONSTANTS ----
-
-hblank_vect: equ 26*4 ; hblank exception vector
-mfp_vect: equ 30*4 ; MFP 68901 exception vector
-key_vect: equ (64+6)*4 ; keyboard/midi exception vector
-
 	q_module debug
-
-	q_global start
-
-	jmp patch ; used for MONST breakpoints
-
-patch:
-
-	jmp elite ; patched by DEBUG
-
-	ds.w 128
 
 
 * **************************************
@@ -154,100 +138,6 @@ q_debug_m68_1:
 	add.b #7,d0
 q_debug_m68_3:
 	jmp print_char ; print and exit
-
-
-* ********************************
-* **							**
-* ** MONST - EXIT BACK TO MONST **
-* **							**
-* ********************************
-
-* Restores the system and exits to MONST.
-
-	q_subr monst,global
-
-	move.l (sp)+,patch+2 ; patch jump address
-	q_save_all save ; all registers
-	move.l sys_key(a6),d0 ; restore system
-; Quelo: 	if <ne> then.s
-	beq.s q_debug_m68_5
-	move.l d0,key_vect
-q_debug_m68_5:
-	move.l vblank_ptr(a6),d0
-; Quelo: 	if <ne> then.s
-	beq.s q_debug_m68_7
-	move.l d0,a0
-	clr.l (a0)
-q_debug_m68_7:
-	pea monst_palette(pc) ; define palette
-	q_ext_bios setpalette,6
-	bset #0,conterm ; enable keyclick
-	clr -(sp) ; screen back to $78000
-	q_push.l #$78000
-	q_push.l #$78000
-	q_ext_bios setscreen,12
-	q_restore_all restore ; all registers
-	jmp start ; jump to MONST
-
-
-* *******************************************
-* **									   **
-* ** TRAPS - 68000 TRAP EXCEPTION HANDLERS **
-* **									   **
-* *******************************************
-
-* These routines are called whenever there is an illegal exception error,
-* e.g. bus error.
-
-* Entry: None
-* Exit:  None
-
-* Regs: ?
-* Subr: ?
-
-	q_global traps
-
-	bsr dec_trap ; bus error
-	bsr dec_trap ; address error
-	lea vars,a6 ; point to Elite's variables
-	move.b scr_base+1(a6),vram_base+0 ; set screen base address
-	move.b scr_base+2(a6),vram_base+2
-	clr palette+0 ; set colour #0 to black
-	move #$777,palette+2 ; set colour #1 to white
-	lea text2(pc),a0 ; print trap message
-	jsr print_string
-	move trap_no,d0 ; print trap #
-	bsr hex_byte
-	lea text3(pc),a0 ; print top 7 words of stack
-	jsr print_string
-	q_loop 1,7
-	q_pop d0
-	bsr hex_word
-	q_next 1
-q_debug_m68_9:
-	bra q_debug_m68_9
-q_debug_m68_10:
-
-
-* ********************************************
-* **										**
-* ** DEC_TRAP - COUNT DOWN EXCEPTION NUMBER **
-* **										**
-* ********************************************
-
-* Just decrements the exception number.
-
-* Entry: None
-* Exit:  None
-
-* Regs: ?
-* Subr: ?
-
-	q_subr dec_trap
-
-	q_dec trap_no
-
-	q_ret
 
 
 * ******************************************
@@ -424,19 +314,8 @@ debug_table:
 
 no_entries: equ (*-debug_table)/4
 
-trap_no: dc.w 4 ; trap number of exception
-
-* Palette for debugging.
-
-monst_palette:
-
-	dc.w $000,$777,$777,$777,$777,$777,$777,$777
-	dc.w $777,$777,$777,$777,$777,$777,$777,$777
-
 * Text messages.
 
-text2: dc.b c_cursor,0,12,c_colour,white,black,'Trap #$',0
-text3: dc.b ' - ',0
 text4: dc.b 'Hacker V1.0',0
 text5: dc.b 'Byte to change ? ',0
 text6: dc.b 'New value for byte ? ',0

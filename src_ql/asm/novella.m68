@@ -21,7 +21,7 @@
 	include "macros.m68"
 
 	xref rand,print_string,print_number,prepare_text,input_line,blank_screen
-	xref clear_input,print_centre,wait_key,monst,str_compare,shut_down
+	xref clear_input,print_centre,wait_key,str_compare,shut_down
 
 * ---- LOCAL CONSTANTS ----
 
@@ -48,6 +48,9 @@ xor_mask: equ 36 ; mask to XOR stored input
 
 	q_subr novella,global
 
+	ifne noprotect ; QL build option: skip only the novella question
+	q_ret
+	endc
 	ifeq use_novella ; debug - no protection required
 	q_ret
 	endc

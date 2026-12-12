@@ -1,0 +1,1823 @@
+	include "common.def"
+; QLGFX - native Sinclair QL Mode 8 drawing layer (new module for the QL port).
+;
+; The game keeps its Atari ST logical screen (320 x 200). This module maps it
+; onto the QL Mode 8 screen (256 x 256, 8 colours) with the proportions of a
+; 4:3 display: x * 0.8 and y * 1.28, by table:
+;
+;   QG_XMAP[x] = (x * 4) / 5            x = 0..320  (320 -> 256)
+;   QG_YMAP[y] = ceil(y * 256 / 200)    y = 0..200  (first QL row of ST row y)
+;
+; ST row y covers QL rows QG_YMAP[y] .. QG_YMAP[y+1]-1 (one or two rows).
+;
+; Mode 8 word = four pixels. Pixel k (0..3, left to right) uses bits 7-2k
+; (green or red) and 6-2k (flash or blue) of the even (green, flash) and odd
+; (red, blue) bytes. QL colour q: bit 2 green, bit 1 red, bit 0 blue.
+;
+; Screen buffers are QL-format (32768 bytes, 128 bytes per row). The game's
+; two ST screens are two such buffers; the shown one is copied to $20000
+; (or, with Minerva's second screen, flipped in hardware - later). When the
+; game draws into the buffer on display, every primitive is applied to $20000
+; as well (QG_MIRROR), so direct drawing stays visible as on the ST.
+
+	include "macros.m68"
+
+	xref ql_buf1,ql_buf2 ; qlos
+
+	section text,code
+
+ql_screen: equ $20000 ; QL screen #0
+mc_stat: equ $18063 ; ZX8301 display control (bit 7: screen at $28000)
+sv_mcsta: equ $34 ; system variable: copy of MC_STAT
+
+* ***************************************
+* **								   **
+* ** QG_INIT - BUILD TABLES AND COLOURS **
+* **								   **
+* ***************************************
+
+* Entry: None
+* Entry: D0.L = system variables when Minerva's dual screen is used, else 0
+* Exit:  None
+* Regs:  D0-D2/A0 corrupt.
+
+	q_subr qg_init,global
+
+	move.l #qg_dirty_none,qg_dirty_ptr
+	lea qg_dirty1,a0 ; everything changed at the start
+	move.w #2*256/4-1,d1
+.dirty:
+	move.l #-1,(a0)+
+	dbra d1,.dirty
+	move.l d0,qg_sysv ; dual screen: the game draws on $20000/$28000
+	beq.s .one
+	moveq #-1,d1 ; no buffer is ever 'the copied one', so
+	move.l d1,qg_visible ; nothing is mirrored to $20000
+.one:
+	lea qg_xmap,a0 ; x map
+	moveq #0,d0
+.xloop:
+	move.w d0,d1
+	lsl.w #2,d1
+	ext.l d1
+	divu #5,d1
+	move.w d1,(a0)+
+	addq.w #1,d0
+	cmp.w #320+16,d0
+	bls.s .xloop
+	lea qg_ymap,a0 ; y map
+	moveq #0,d0
+.yloop:
+	moveq #0,d1 ; ceil(y * 256 / 200), unsigned (y >= 128 overflows a word)
+	move.w d0,d1
+	lsl.l #8,d1
+	add.l #199,d1
+	divu #200,d1
+	move.w d1,(a0)+
+	addq.w #1,d0
+	cmp.w #200+8,d0
+	bls.s .yloop
+	lea qg_default_pal(pc),a0 ; colours for the game palette
+	bra qg_palette
+
+
+* ****************************************************
+* **												**
+* ** QG_PALETTE - MAP AN ST PALETTE TO QL COLOURS	**
+* **												**
+* ****************************************************
+
+* Entry: A0 = ptr: 16 ST colour words ($0RGB)
+* Exit:  None
+* Regs:  All preserved.
+
+	q_subr qg_palette,global
+
+	movem.l d0-d3/a0-a4,-(sp)
+	move.l a0,a3
+	lea qg_colw,a1
+	lea qg_qcol,a2
+	lea qg_st_to_ql(pc),a0
+	lea qg_qlw(pc),a4
+	moveq #16-1,d2
+.loop:
+	move.w (a3)+,d0
+	move.w d0,d1 ; index = r*64 + g*8 + b
+	and.w #$700,d1
+	lsr.w #2,d1
+	move.w d0,d3
+	and.w #$070,d3
+	lsr.w #1,d3
+	or.w d3,d1
+	and.w #$007,d0
+	or.w d0,d1
+	moveq #0,d0
+	move.b (a0,d1.w),d0
+	move.b d0,(a2)+
+	add.w d0,d0
+	move.w (a4,d0.w),(a1)+
+	dbra d2,.loop
+	movem.l (sp)+,d0-d3/a0-a4
+	rts
+
+* QL colour (0..7) -> solid Mode 8 word.
+
+qg_qlw:
+	dc.w $0000,$0055,$00aa,$00ff,$aa00,$aa55,$aaaa,$aaff
+
+
+* ********************************************
+* **										**
+* ** QG_FILL - FILL A QL RECTANGLE (PATTERN) **
+* **										**
+* ********************************************
+
+* Fills QL pixels qx0..qx1, rows qy0..qy1 (inclusive) of buffer A4 with a
+* pattern: D3 on even rows, D4 on odd rows. D7 = 0 replace, 1 XOR.
+
+* Entry: D0 = qx0, D1 = qy0, D2 = qx1, D5 = qy1, D3/D4 = patterns
+*		 D7 = mode, A4 = buffer
+* Exit:  None
+* Regs:  D0-D7/A0-A3 corrupt.
+
+	q_subr qg_fill,global
+
+	tst.w d0 ; clip to the screen
+	bpl.s .c1
+	moveq #0,d0
+.c1:
+	tst.w d1
+	bpl.s .c2
+	moveq #0,d1
+.c2:
+	cmp.w #255,d2
+	ble.s .c3
+	move.w #255,d2
+.c3:
+	cmp.w #255,d5
+	ble.s .c4
+	move.w #255,d5
+.c4:
+	cmp.w d0,d2 ; empty ?
+	blt .done
+	cmp.w d1,d5
+	blt .done
+	move.w d0,d6 ; left mask
+	and.w #3,d6
+	add.w d6,d6
+	lea qg_lmask(pc),a1
+	move.w (a1,d6.w),qg_lm ; left mask
+	move.w d2,d6 ; right mask
+	and.w #3,d6
+	add.w d6,d6
+	lea qg_rmask(pc),a1
+	move.w (a1,d6.w),qg_rm ; right mask
+	lsr.w #2,d0 ; word columns
+	lsr.w #2,d2
+	sub.w d0,d2 ; D2 = words - 1
+	add.w d0,d0 ; byte offset of the first word
+	move.w d1,d6
+	lsl.w #7,d6
+	add.w d0,d6
+	lea (a4,d6.w),a0 ; A0 = first word of the first row
+	sub.w d1,d5 ; D5 = rows - 1
+	move.l qg_dirty_ptr,a3 ; changed row flags
+	adda.w d1,a3
+	btst #0,d1 ; start on an odd row ?
+	beq.s .row
+	exg d3,d4
+.row:
+	st (a3)+
+	move.l a0,a1
+	move.w d3,d6 ; A2 = pattern of this row in both words
+	swap d6
+	move.w d3,d6
+	move.l d6,a2
+	move.w d2,d6
+	bne.s .wide
+	move.w qg_lm,d0 ; one word: both edge masks
+	and.w qg_rm,d0
+	bsr.s .edge
+	bra.s .next
+.wide:
+	move.w qg_lm,d0 ; left edge
+	bsr.s .edge
+	subq.w #2,d6
+	bmi.s .right
+	tst.w d7
+	bne.s .xmid
+	addq.w #1,d6 ; D6 = middle words
+	lsr.w #1,d6 ; odd one first
+	bcc.s .even
+	move.w d3,(a1)+
+.even:
+	move.w d6,d0 ; then 4 longs per pass, the rest one by one
+	lsr.w #2,d6
+	beq.s .tail
+	subq.w #1,d6
+.mid4:
+	move.l a2,(a1)+
+	move.l a2,(a1)+
+	move.l a2,(a1)+
+	move.l a2,(a1)+
+	dbra d6,.mid4
+.tail:
+	and.w #3,d0
+	beq.s .right
+	subq.w #1,d0
+.mid1:
+	move.l a2,(a1)+
+	dbra d0,.mid1
+	bra.s .right
+.xmid:
+	eor.w d3,(a1)+
+	dbra d6,.xmid
+.right:
+	move.w qg_rm,d0
+	bsr.s .edge
+.next:
+	exg d3,d4 ; alternate the row pattern
+	lea 128(a0),a0
+	dbra d5,.row
+.done:
+	rts
+
+* Masked word at (A1)+: mask D0, pattern D3, mode D7. D1 corrupt.
+
+.edge:
+	tst.w d7
+	bne.s .xedge
+	move.w d3,d1
+	and.w d0,d1
+	not.w d0
+	and.w d0,(a1)
+	or.w d1,(a1)+
+	rts
+.xedge:
+	and.w d3,d0
+	eor.w d0,(a1)+
+	rts
+
+qg_lmask:
+	dc.w $ffff,$3f3f,$0f0f,$0303 ; pixels k..3
+qg_rmask:
+	dc.w $c0c0,$f0f0,$fcfc,$ffff ; pixels 0..k
+
+
+* *********************************************
+* **										 **
+* ** QG_CLEAR_VIEW - CLEAR THE 3D WINDOW	 **
+* **										 **
+* *********************************************
+
+* Clears the QL pixels of the ST 3D window (x_left..x_left+x_size-1,
+* y_top..y_top+y_size-1) to black: edge words masked by QG_FILL, the
+* middle words with MOVEM (twice as fast as MOVE.L on the 68008 bus).
+
+* Entry: A4 = buffer
+* Regs:  D0-D7/A0-A3 corrupt.
+
+qv_x0: equ x_left*4/5 ; QL columns and rows of the window
+qv_x1: equ (x_left+x_size)*4/5-1
+qv_y0: equ (y_top*256+199)/200
+qv_y1: equ ((y_top+y_size)*256+199)/200-1
+qv_w0: equ (qv_x0+3)/4 ; first and last whole words
+qv_w1: equ (qv_x1+1)/4-1
+qv_longs: equ (qv_w1-qv_w0+1)/2 ; whole words as longs (+ an odd word)
+
+	q_subr qg_clear_view,global
+
+	moveq #0,d3 ; left edge
+	moveq #0,d4
+	moveq #0,d7
+	move.w #qv_x0,d0
+	move.w #qv_y0,d1
+	move.w #qv_w0*4-1,d2
+	move.w #qv_y1,d5
+	cmp.w d0,d2
+	blt.s .no_left
+	bsr qg_fill
+.no_left:
+	moveq #0,d3 ; right edge
+	moveq #0,d4
+	moveq #0,d7
+	move.w #(qv_w1+1)*4,d0
+	move.w #qv_y0,d1
+	move.w #qv_x1,d2
+	move.w #qv_y1,d5
+	cmp.w d0,d2
+	blt.s .no_right
+	bsr qg_fill
+.no_right:
+	move.l qg_dirty_ptr,a0 ; changed rows
+	lea qv_y0(a0),a0
+	move.w #qv_y1-qv_y0,d7
+.mark:
+	st (a0)+
+	dbra d7,.mark
+	lea qv_y0*128+qv_w0*2(a4),a0 ; middle: MOVEM of 12 zero registers
+	move.w #qv_y1-qv_y0,d7
+	move.l d7,-(sp)
+	moveq #0,d0
+	moveq #0,d1
+	moveq #0,d2
+	moveq #0,d3
+	moveq #0,d4
+	moveq #0,d5
+	moveq #0,d6
+	sub.l a1,a1
+	sub.l a2,a2
+	sub.l a3,a3
+	sub.l a5,a5
+.row:
+	move.l a0,a4
+	rept qv_longs/11
+	movem.l d0-d6/a1-a3/a5,(a4)
+	lea 44(a4),a4
+	endr
+	rept qv_longs-(qv_longs/11)*11
+	move.l d0,(a4)+
+	endr
+	ifne (qv_w1-qv_w0+1)&1
+	move.w d0,(a4)+
+	endc
+	lea 128(a0),a0
+	subq.w #1,2(sp)
+	bpl.s .row
+	addq.l #4,sp
+	rts
+
+
+* ***************************************************
+* **											   **
+* ** QG_ROWS_SAVE / QG_ROWS_LOAD - ROW BAND CACHE  **
+* **											   **
+* ***************************************************
+
+* Saves rows D0..D0+D1-1 (the 3D window's whole words) of buffer A4 to A1,
+* or loads them back from A1 into buffer A4 (through QG_DRAW).
+
+* Entry: D0 = first QL row, D1 = rows, A1 = cache, A4 = buffer
+* Regs:  D0-D2/A0-A1 corrupt.
+
+	q_subr qg_rows_save,global
+
+	lsl.w #7,d0
+	lea qv_w0*2(a4,d0.w),a0
+	subq.w #1,d1
+.row:
+	move.w #qv_longs-1,d2
+.l:
+	move.l (a0)+,(a1)+
+	dbra d2,.l
+	lea 128-qv_longs*4(a0),a0
+	dbra d1,.row
+	rts
+
+	q_subr qg_rows_load,global
+
+	move.l qg_dirty_ptr,a0 ; changed rows
+	adda.w d0,a0
+	move.w d1,d2
+	subq.w #1,d2
+.mark:
+	st (a0)+
+	dbra d2,.mark
+	lsl.w #7,d0
+	lea qv_w0*2(a4,d0.w),a0
+	subq.w #1,d1
+.row:
+	move.w #qv_longs-1,d2
+.l:
+	move.l (a1)+,(a0)+
+	dbra d2,.l
+	lea 128-qv_longs*4(a0),a0
+	dbra d1,.row
+	rts
+
+
+* ***************************************
+* **								   **
+* ** QG_PLOT - PLOT A QL PIXEL		   **
+* **								   **
+* ***************************************
+
+* Entry: D0 = qx, D1 = qy, D3 = colour word, A4 = buffer
+* Regs:  D0-D2/A0 corrupt.
+
+	q_subr qg_plot,global
+
+	cmp.w #255,d0 ; off screen ?
+	bhi .off
+	cmp.w #255,d1
+	bhi .off
+	move.l qg_dirty_ptr,a0 ; changed row
+	st (a0,d1.w)
+	move.w d0,d2
+	and.w #3,d2
+	add.w d2,d2
+	lsr.w #2,d0
+	add.w d0,d0
+	lsl.w #7,d1
+	add.w d1,d0
+	lea (a4,d0.w),a0
+	move.w qg_pmask(pc,d2.w),d2
+	move.w d3,d0
+	and.w d2,d0
+	not.w d2
+	and.w d2,(a0)
+	or.w d0,(a0)
+.off:
+	rts
+
+qg_pmask:
+	dc.w $c0c0,$3030,$0c0c,$0303
+
+
+* *************************************
+* **								 **
+* ** QG_LINE - DRAW A QL LINE		 **
+* **								 **
+* *************************************
+
+* Bresenham line between two QL points (inclusive), no clipping.
+
+* Entry: (D0,D1) - (D2,D3) = QL coords, D4 = colour word, A4 = buffer
+* Regs:  D0-D7/A0-A2 corrupt.
+
+	q_subr qg_line,global
+
+	cmp.w #255,d0 ; (callers clip; ignore anything off screen)
+	bhi .off
+	cmp.w #255,d1
+	bhi .off
+	cmp.w #255,d2
+	bhi .off
+	cmp.w #255,d3
+	bhi .off
+	lea qg_pmask(pc),a2
+	cmp.w d1,d3 ; draw downwards
+	bge.s .down
+	exg d0,d2
+	exg d1,d3
+.down:
+	sub.w d1,d3 ; D3 = dy (>= 0)
+	move.l qg_dirty_ptr,a0 ; changed rows D1..D1+D3
+	adda.w d1,a0
+	move.w d3,d6
+.mark:
+	st (a0)+
+	dbra d6,.mark
+	moveq #2,d5 ; D5 = +2 right, -2 left
+	sub.w d0,d2 ; D2 = dx
+	bpl.s .right
+	neg.w d2
+	moveq #-2,d5
+.right:
+	move.w d0,d6 ; D6 = pixel index * 2
+	and.w #3,d6
+	add.w d6,d6
+	lsr.w #2,d0
+	add.w d0,d0
+	lsl.w #7,d1
+	add.w d1,d0
+	lea (a4,d0.w),a0
+	cmp.w d3,d2
+	blt.s .steep
+	move.w d2,d7 ; x major: D7 = count, D1 = error
+	move.w d2,d1
+	lsr.w #1,d1
+.xloop:
+	bsr.s .pixel
+	bsr.s .xstep
+	sub.w d3,d1
+	bcc.s .xnext
+	add.w d2,d1
+	lea 128(a0),a0
+.xnext:
+	dbra d7,.xloop
+	rts
+.steep:
+	move.w d3,d7 ; y major
+	move.w d3,d1
+	lsr.w #1,d1
+.yloop:
+	bsr.s .pixel
+	lea 128(a0),a0
+	sub.w d2,d1
+	bcc.s .ynext
+	add.w d3,d1
+	bsr.s .xstep
+.ynext:
+	dbra d7,.yloop
+	rts
+
+.pixel:
+	move.w d1,a1 ; save the error term
+	move.w (a0),d1 ; new = old ^ ((old ^ colour) & mask)
+	eor.w d4,d1
+	and.w (a2,d6.w),d1
+	eor.w d1,(a0)
+	move.w a1,d1
+	rts
+
+.off:
+	rts
+
+.xstep:
+	add.w d5,d6
+	bmi.s .wrap_left
+	cmp.w #8,d6
+	blo.s .xs_done
+	moveq #0,d6
+	addq.l #2,a0
+.xs_done:
+	rts
+.wrap_left:
+	moveq #6,d6
+	subq.l #2,a0
+	rts
+
+
+* *************************************************
+* **											 **
+* ** QG_COPY_ROWS - COPY QL ROWS BETWEEN BUFFERS **
+* **											 **
+* *************************************************
+
+* Entry: A0 = source buffer, A1 = destination buffer, D0 = first row,
+*		 D1 = number of rows (1..256)
+* Regs:  D0-D7/A0-A3 corrupt.
+
+	q_subr qg_copy_rows,global
+
+	lsl.w #7,d0
+	ext.l d0
+	adda.l d0,a0
+	adda.l d0,a1
+	subq.w #1,d1
+.row:
+	movem.l (a0)+,d0/d2-d7/a2 ; 32 bytes
+	movem.l d0/d2-d7/a2,(a1)
+	movem.l (a0)+,d0/d2-d7/a2
+	movem.l d0/d2-d7/a2,32(a1)
+	movem.l (a0)+,d0/d2-d7/a2
+	movem.l d0/d2-d7/a2,64(a1)
+	movem.l (a0)+,d0/d2-d7/a2
+	movem.l d0/d2-d7/a2,96(a1)
+	lea 128(a1),a1
+	dbra d1,.row
+	rts
+
+
+* *********************************************
+* **										 **
+* ** QG_SHOW - DISPLAY A QL SCREEN BUFFER	 **
+* **										 **
+* *********************************************
+
+* Makes a buffer the one on display: copies it to the QL screen or, with
+* Minerva's dual screen, selects the screen (bit 7 of MC_STAT $18063, kept
+* in SV_MCSTA so that the system writes the same value).
+
+* Entry: D0.L = buffer
+* Regs:  All preserved.
+
+	q_subr qg_show,global
+
+	addq.l #1,qg_frames ; frames shown (for measurements)
+	tst.l qg_sysv
+	beq.s .copy
+	movem.l d1/a0,-(sp)
+	move.l qg_sysv,a0
+	move.b sv_mcsta(a0),d1
+	and.b #$7f,d1
+	cmp.l #ql_screen,d0
+	beq.s .scr0
+	or.b #$80,d1
+.scr0:
+	move.b d1,sv_mcsta(a0)
+	move.b d1,mc_stat
+	movem.l (sp)+,d1/a0
+	rts
+.copy:
+	movem.l d0-d7/a0-a5,-(sp)
+	move.l d0,qg_visible
+	move.l d0,a0
+	bsr qg_dirty_of ; A1 = rows where the screen differs from it
+	cmpa.l #qg_dirty_none,a1
+	beq .whole ; (not a game buffer)
+	lea qg_dirty1,a5 ; A5 = the same for the other buffer
+	cmpa.l a5,a1
+	bne.s .other
+	lea qg_dirty2,a5
+.other:
+	subq.w #1,qg_full_ctr ; now and then copy everything, in case
+	bpl.s .rows ; some writer was not marked
+	move.w #63,qg_full_ctr
+	move.l a1,a2
+	moveq #256/4-1,d1
+.all:
+	move.l #-1,(a2)+
+	dbra d1,.all
+.rows:
+	move.l a0,a3 ; A3 = source row, A4 = screen row
+	lea ql_screen,a4
+	move.w #255,d7
+.row:
+	move.b (a1)+,d0 ; screen row may differ from this buffer ?
+	beq.s .skip
+	clr.b -1(a1)
+	btst #0,d0 ; drawn on: copy it
+	bne.s .copy_row
+	move.l a3,a0 ; only flagged because the other buffer was
+	move.l a4,a2 ; copied: compare first (breaks the cycle of
+	moveq #128/4-1,d1 ; rows copied back and forth)
+.cmp:
+	cmpm.l (a0)+,(a2)+
+	dbne d1,.cmp
+	beq.s .skip ; equal: nothing to do
+.copy_row:
+	or.b #2,(a5) ; screen no longer equal to the other buffer
+	move.l a3,a0
+	movem.l (a0)+,d0-d6/a2
+	movem.l d0-d6/a2,(a4)
+	movem.l (a0)+,d0-d6/a2
+	movem.l d0-d6/a2,32(a4)
+	movem.l (a0)+,d0-d6/a2
+	movem.l d0-d6/a2,64(a4)
+	movem.l (a0)+,d0-d6/a2
+	movem.l d0-d6/a2,96(a4)
+.skip:
+	addq.l #1,a5
+	lea 128(a3),a3
+	lea 128(a4),a4
+	dbra d7,.row
+	movem.l (sp)+,d0-d7/a0-a5
+	rts
+.whole:
+	lea ql_screen,a1
+	moveq #0,d0
+	move.w #256,d1
+	bsr qg_copy_rows
+	lea qg_dirty1,a2 ; unknown content: differs from both buffers
+	move.w #2*256/4-1,d1
+.all2:
+	move.l #-1,(a2)+
+	dbra d1,.all2
+	movem.l (sp)+,d0-d7/a0-a5
+	rts
+
+
+* **************************************************
+* **											  **
+* ** QG_DIRTY_OF / QG_MARK - CHANGED ROW TRACKING **
+* **											  **
+* **************************************************
+
+* Without Minerva's dual screen every buffer shown is copied to $20000.
+* Only the rows that differ are copied: each game buffer has a table of 256
+* flags, set when that row of the screen may differ from the buffer's row.
+* Drawing on a buffer sets its flags (the primitives use the table at
+* QG_DIRTY_PTR, set by QG_DRAW; other writers call QG_MARK_ADDR); drawing on
+* the screen (mirror) sets the other buffer's flags; QG_SHOW copies the
+* flagged rows, clears them and flags those rows for the other buffer.
+* Flags: $FF = drawn on (copy), 2 = the other buffer was copied there
+* (compare with the screen first: equal rows are neither copied nor passed
+* on, so rows equal in both buffers stop being copied).
+
+* QG_DIRTY_OF - Entry: A0 = buffer. Exit: A1 = its table (QG_DIRTY_NONE if
+* none or with the dual screen). Regs: only A1.
+
+	q_subr qg_dirty_of,global
+
+	lea qg_dirty_none,a1
+	tst.l qg_sysv
+	bne.s .x
+	cmpa.l ql_buf1,a0
+	bne.s .b2
+	lea qg_dirty1,a1
+	rts
+.b2:
+	cmpa.l ql_buf2,a0
+	bne.s .x
+	lea qg_dirty2,a1
+.x:
+	rts
+
+* QG_DIRTY_OTHER - before drawing the mirror on the screen: QG_DIRTY_PTR =
+* the table of the other buffer (the one not on display). Regs: preserved.
+
+qg_dirty_other:
+	move.l a0,-(sp)
+	lea qg_dirty2,a0
+	cmpa.l qg_dirty_ptr,a0
+	bne.s .set
+	lea qg_dirty1,a0
+.set:
+	move.l a0,qg_dirty_ptr
+	move.l (sp)+,a0
+	rts
+
+* QG_MARK_ADDR - marks the rows of D0.L bytes from address A0 (inside a game
+* buffer or the screen; anything else is ignored). Regs: all preserved.
+
+	q_subr qg_mark_addr,global
+
+	tst.l qg_sysv
+	bne.s .x
+	tst.l d0 ; nothing ?
+	ble.s .x
+	movem.l d0-d2/a0-a1,-(sp)
+	move.l a0,d1 ; find the buffer holding A0
+	move.l ql_buf1,a0
+	bsr.s .in
+	beq.s .found
+	move.l ql_buf2,a0
+	bsr.s .in
+	beq.s .found
+	lea ql_screen,a0
+	bsr.s .in
+	bne.s .done
+.found:
+	bsr qg_dirty_of ; A1 = table
+	cmpa.l #qg_dirty_none,a1
+	bne.s .table
+	lea qg_dirty1,a1 ; the screen: both buffers' flags
+	bsr.s .range
+	lea qg_dirty2,a1
+.table:
+	bsr.s .range
+.done:
+	movem.l (sp)+,d0-d2/a0-a1
+.x:
+	rts
+.range: ; flags of D0 bytes at offset D1-A0 in table A1 (D0-D2/A1 kept)
+	movem.l d0-d1/a1,-(sp)
+	sub.l a0,d1 ; D1 = offset, D0 = last offset
+	add.l d1,d0
+	subq.l #1,d0
+	cmp.l #32767,d0
+	bls.s .end_ok
+	move.l #32767,d0
+.end_ok:
+	lsr.l #7,d1
+	lsr.l #7,d0
+	sub.w d1,d0
+	adda.w d1,a1
+.mark:
+	st (a1)+
+	dbra d0,.mark
+	movem.l (sp)+,d0-d1/a1
+	rts
+.in: ; Z set if D1 is inside the buffer A0 (D2 corrupt)
+	move.l d1,d2
+	sub.l a0,d2
+	cmp.l #32768,d2
+	bhs.s .out
+	cmp.b d2,d2 ; Z
+	rts
+.out:
+	moveq #1,d2 ; NZ
+	rts
+
+
+* *********************************************************
+* **													 **
+* ** QG_TARGETS - BUFFERS FOR THE CURRENT DRAWING TARGET **
+* **													 **
+* *********************************************************
+
+* Entry: D0.L = buffer the game draws into
+* Exit:  QG_TARGET = D0, QG_MIRROR = $20000 if that buffer is on display,
+*		 otherwise 0.
+* Regs:  All preserved.
+
+	q_subr qg_targets,global
+
+	move.l d0,qg_target
+	clr.l qg_mirror
+	cmp.l qg_visible,d0
+	bne.s .x
+	move.l #ql_screen,qg_mirror
+.x:
+	rts
+
+
+* ************************************************************
+* **														**
+* ** QG_DRAW - DRAW ON THE GAME BUFFER (AND THE SCREEN COPY) **
+* **														**
+* ************************************************************
+
+* Runs a drawing routine with A4 = the game's current buffer (SCR_BASE) and,
+* when that buffer is the one on display, again with A4 = $20000.
+
+* Entry: A3 = routine (arguments in D0-D7), A6 = game variables
+* Exit:  None
+* Regs:  All preserved.
+
+	q_subr qg_draw,global
+
+	movem.l d0-d7/a0-a5,-(sp)
+	move.l scr_base(a6),a0
+	bsr qg_dirty_of
+	move.l a1,qg_dirty_ptr
+	movem.l (sp),d0-d7/a0-a1
+	move.l scr_base(a6),a4
+	jsr (a3)
+	move.l scr_base(a6),d0
+	cmp.l qg_visible,d0
+	bne.s .done
+	bsr qg_dirty_other
+	movem.l (sp),d0-d7/a0-a3
+	lea ql_screen,a4
+	jsr (a3)
+.done:
+	movem.l (sp)+,d0-d7/a0-a5
+	rts
+
+* Same, on an explicit buffer. Entry: A5 = buffer (instead of SCR_BASE).
+
+	q_subr qg_draw_on,global
+
+	movem.l d0-d7/a0-a5,-(sp)
+	move.l a5,a0
+	bsr qg_dirty_of
+	move.l a1,qg_dirty_ptr
+	movem.l (sp),d0-d7/a0-a1
+	move.l a5,a4
+	jsr (a3)
+	move.l a5,d0
+	cmp.l qg_visible,d0
+	bne.s .done
+	bsr qg_dirty_other
+	movem.l (sp),d0-d7/a0-a3
+	lea ql_screen,a4
+	jsr (a3)
+.done:
+	movem.l (sp)+,d0-d7/a0-a5
+	rts
+
+
+* ************************************************
+* **											**
+* ** QG_ST_FILL - FILL AN ST RECTANGLE (PATTERN) **
+* **											**
+* ************************************************
+
+* Entry: D0 = x0, D1 = y0, D2 = x1, D5 = y1 (ST pixels, inclusive, on screen)
+*		 D3/D4 = patterns for even/odd QL rows, D7 = 0 replace, 1 XOR
+*		 A4 = buffer
+* Regs:  D0-D7/A0-A3 corrupt.
+
+	q_subr qg_st_fill,global
+
+	bsr qg_clamp_x0x2
+	bsr qg_clamp_y1y5
+	lea qg_xmap,a0
+	add.w d0,d0
+	move.w (a0,d0.w),d0 ; qx0
+	addq.w #1,d2
+	add.w d2,d2
+	move.w (a0,d2.w),d2
+	subq.w #1,d2 ; qx1 (at least qx0)
+	cmp.w d0,d2
+	bge.s .x_ok
+	move.w d0,d2
+.x_ok:
+	lea qg_ymap,a0
+	add.w d1,d1
+	move.w (a0,d1.w),d1 ; qy0
+	addq.w #1,d5
+	add.w d5,d5
+	move.w (a0,d5.w),d5
+	subq.w #1,d5 ; qy1
+	bra qg_fill
+
+
+* *******************************************
+* **									   **
+* ** QG_ST_LINE - LINE BETWEEN ST POINTS   **
+* **									   **
+* *******************************************
+
+* Entry: (D0,D1) - (D2,D3) = ST coords (on screen), D4 = colour word, A4 = buffer
+* Regs:  D0-D7/A0-A2 corrupt.
+
+	q_subr qg_st_line,global
+
+	cmp.w d1,d3 ; horizontal: the whole band of QL rows of that ST
+	bne.s .line ; row (shapes filled with lines have no gaps)
+	cmp.w d0,d2
+	bge.s .ordered
+	exg d0,d2
+.ordered:
+	move.w d1,d5
+	move.w d4,d3
+	moveq #0,d7
+	bra qg_st_fill
+.line:
+	bsr qg_clamp_x0x2
+	exg d3,d5
+	bsr qg_clamp_y1y5
+	exg d3,d5
+	lea qg_xmap,a0
+	add.w d0,d0
+	move.w (a0,d0.w),d0
+	add.w d2,d2
+	move.w (a0,d2.w),d2
+	lea qg_ymap,a0
+	add.w d1,d1
+	move.w (a0,d1.w),d1
+	add.w d3,d3
+	move.w (a0,d3.w),d3
+	bra qg_line
+
+
+* *****************************************
+* **									 **
+* ** QG_ST_PLOT - PLOT AN ST PIXEL		 **
+* **									 **
+* *****************************************
+
+* Entry: (D0,D1) = ST coords (on screen), D3 = colour word, A4 = buffer
+* Regs:  D0-D2/A0 corrupt.
+
+	q_subr qg_st_plot,global
+
+	cmp.w #319,d0 ; off screen ?
+	bhi .off
+	cmp.w #199,d1
+	bhi .off
+	lea qg_xmap,a0
+	add.w d0,d0
+	move.w (a0,d0.w),d0
+	lea qg_ymap,a0
+	add.w d1,d1
+	move.w (a0,d1.w),d1
+	bra qg_plot
+.off:
+	rts
+
+* QG_ST_PLOT_FREE - plots an ST pixel only where the QL pixel is black (chart
+* range circles must not cover the planets).
+* Entry: (D0,D1) = ST coords, D3 = colour word, A4 = buffer. Regs: D0-D2/A0.
+
+	q_subr qg_st_plot_free,global
+
+	cmp.w #319,d0
+	bhi.s .off
+	cmp.w #199,d1
+	bhi.s .off
+	lea qg_xmap,a0
+	add.w d0,d0
+	move.w (a0,d0.w),d0
+	lea qg_ymap,a0
+	add.w d1,d1
+	move.w (a0,d1.w),d1
+	move.w d0,d2 ; pixel bits
+	and.w #3,d2
+	add.w d2,d2
+	move.w qg_pmask2(pc,d2.w),d2
+	move.l d1,-(sp)
+	lsl.w #7,d1
+	move.l d0,-(sp)
+	lsr.w #2,d0
+	add.w d0,d0
+	add.w d0,d1
+	move.l (sp)+,d0
+	and.w (a4,d1.w),d2
+	move.l (sp)+,d1
+	tst.w d2
+	bne.s .off
+	bra qg_plot
+.off:
+	rts
+
+qg_pmask2:
+	dc.w $c0c0,$3030,$0c0c,$0303
+
+* Clamp ST x (D0, D2) to 0..319 and y (D1, D5) to 0..199.
+
+qg_clamp_x0x2:
+	tst.w d0
+	bpl.s .a
+	moveq #0,d0
+.a:	cmp.w #319,d0
+	ble.s .b
+	move.w #319,d0
+.b:	tst.w d2
+	bpl.s .c
+	moveq #0,d2
+.c:	cmp.w #319,d2
+	ble.s .d
+	move.w #319,d2
+.d:	rts
+
+qg_clamp_y1y5:
+	tst.w d1
+	bpl.s .a
+	moveq #0,d1
+.a:	cmp.w #199,d1
+	ble.s .b
+	move.w #199,d1
+.b:	tst.w d5
+	bpl.s .c
+	moveq #0,d5
+.c:	cmp.w #199,d5
+	ble.s .d
+	move.w #199,d5
+.d:	rts
+
+* ********************************************
+* **										**
+* ** QG_INK_WORD - SOLID WORD OF AN ST INK  **
+* **										**
+* ********************************************
+
+* Entry: D0 = ST colour index (0..15)
+* Exit:  D0 = solid Mode 8 word
+* Regs:  A0 corrupt.
+
+	q_subr qg_ink_word,global
+
+	and.w #15,d0
+	add.w d0,d0
+	lea qg_colw,a0
+	move.w (a0,d0.w),d0
+	rts
+
+* ****************************************************
+* **												**
+* ** QG_MASK_INDEX - ST COLOUR OF A PLANE MASK SET	**
+* **												**
+* ****************************************************
+
+* The ST drawing code points COLOUR_PTR at four plane words (0 or $FFFF):
+* COLOUR_MASKS for lines and plots, PANEL_COLOURS for ship panels (even line
+* masks, then odd line masks).
+
+* Entry: A0 = ptr: four plane words
+* Exit:  D0 = ST colour index (0..15)
+* Regs:  D1 corrupt.
+
+	q_subr qg_mask_index,global
+
+	moveq #0,d0
+	tst.w (a0)
+	beq.s .p1
+	addq.w #1,d0
+.p1:
+	tst.w 2(a0)
+	beq.s .p2
+	addq.w #2,d0
+.p2:
+	tst.w 4(a0)
+	beq.s .p3
+	addq.w #4,d0
+.p3:
+	tst.w 6(a0)
+	beq.s .p4
+	addq.w #8,d0
+.p4:
+	rts
+
+* *************************************************************
+* **														 **
+* ** QG_PAIR_WORDS - STIPPLE WORDS FOR TWO ST COLOURS		 **
+* **														 **
+* *************************************************************
+
+* The ST fills panels with one colour on even lines and another on odd
+* lines; the QL version uses a checkerboard of the two QL colours.
+
+* Entry: D0 = even-line colour, D1 = odd-line colour (ST indices)
+* Exit:  D3 = even-row word, D4 = odd-row word
+* Regs:  D0-D1/A0 corrupt.
+
+	q_subr qg_pair_words,global
+
+	lea qg_colw,a0
+	and.w #15,d0
+	add.w d0,d0
+	move.w (a0,d0.w),d3 ; colour A
+	and.w #15,d1
+	add.w d1,d1
+	move.w (a0,d1.w),d4 ; colour B
+	move.w d3,d0
+	move.w d4,d1
+	and.w #$cccc,d3
+	and.w #$3333,d1
+	or.w d1,d3 ; even rows: A, B, A, B
+	and.w #$cccc,d4
+	and.w #$3333,d0
+	or.w d0,d4 ; odd rows: B, A, B, A
+	rts
+
+* *******************************************
+* **									   **
+* ** QG_CHAR - DRAW A CHARACTER (6 x 10)   **
+* **									   **
+* *******************************************
+
+* Draws a character of the QL font in the cell that the ST's 8 x 8 cell at
+* (x, y) maps to (6 or 7 QL pixels wide, 10 or 11 rows). Paper 0 is
+* transparent, as on the ST.
+
+* Entry: D0 = character (32..127), D1 = ST x, D2 = ST y (top of the cell),
+*		 D3 = ink, D4 = paper (ST colour indices), A4 = buffer
+* Regs:  D0-D7/A0-A3 corrupt.
+
+	q_subr qg_char,global
+
+	cmp.w #312,d1 ; keep the cell on screen
+	bhi .done
+	cmp.w #192,d2
+	bhi .done
+	sub.w #32,d0
+	bcs .done
+	cmp.w #95,d0
+	bhi .done
+	mulu #10,d0
+	lea qg_font(pc),a2
+	adda.w d0,a2 ; A2 = glyph
+	move.w d3,d0 ; ink word
+	jsr qg_ink_word
+	move.w d0,qg_cink
+	lea qg_xmap,a0 ; QL cell
+	add.w d1,d1
+	move.w (a0,d1.w),qg_cx0
+	move.w 16(a0,d1.w),d0
+	subq.w #1,d0
+	move.w d0,qg_cx1
+	lea qg_ymap,a0
+	add.w d2,d2
+	move.w (a0,d2.w),qg_cy0
+	move.w 16(a0,d2.w),d0
+	subq.w #1,d0
+	move.w d0,qg_cy1
+	tst.w d4 ; paper ?
+	beq.s .ink
+	move.w d4,d0
+	jsr qg_ink_word
+	move.w d0,d3
+	move.w d0,d4
+	move.w qg_cx0,d0
+	move.w qg_cy0,d1
+	move.w qg_cx1,d2
+	move.w qg_cy1,d5
+	moveq #0,d7
+	move.l a2,-(sp)
+	bsr qg_fill
+	move.l (sp)+,a2
+.ink:
+	move.l qg_dirty_ptr,a1 ; changed rows
+	move.w qg_cy0,d1
+	adda.w d1,a1
+	move.w qg_cy1,d0
+	sub.w d1,d0
+	bmi.s .marked
+.mark:
+	st (a1)+
+	dbra d0,.mark
+.marked:
+	move.w qg_cy0,d1 ; first row address
+	lsl.w #7,d1
+	move.w qg_cx0,d0
+	move.w d0,d6
+	and.w #3,d6 ; D6 = pixel phase
+	lsr.w #2,d0
+	add.w d0,d0
+	add.w d0,d1
+	lea (a4,d1.w),a0
+	move.w qg_cy1,d7 ; rows = min(10, cell rows)
+	sub.w qg_cy0,d7
+	cmp.w #9,d7
+	bls.s .rows
+	moveq #9,d7
+.rows:
+	move.w qg_cink,d4
+	lea qg_nib(pc),a1
+.row:
+	moveq #0,d0
+	move.b (a2)+,d0
+	beq.s .next
+	lsl.w #8,d0 ; pixel bits from bit 15, shifted by the phase
+	lsr.w d6,d0
+	move.w d0,d1 ; word 0
+	rol.w #4,d1
+	and.w #15,d1
+	beq.s .w1
+	add.w d1,d1
+	move.w (a0),d2
+	eor.w d4,d2
+	and.w (a1,d1.w),d2
+	eor.w d2,(a0)
+.w1:
+	move.w d0,d1 ; word 1
+	lsr.w #8,d1
+	and.w #15,d1
+	beq.s .w2
+	add.w d1,d1
+	move.w 2(a0),d2
+	eor.w d4,d2
+	and.w (a1,d1.w),d2
+	eor.w d2,2(a0)
+.w2:
+	move.w d0,d1 ; word 2
+	lsr.w #4,d1
+	and.w #15,d1
+	beq.s .next
+	add.w d1,d1
+	move.w 4(a0),d2
+	eor.w d4,d2
+	and.w (a1,d1.w),d2
+	eor.w d2,4(a0)
+.next:
+	lea 128(a0),a0
+	dbra d7,.row
+.done:
+	rts
+
+* Four pixel bits (bit 3 = leftmost) -> Mode 8 mask word.
+
+	xdef qg_nib,qg_font
+qg_nib:
+	dc.w $0000,$0303,$0c0c,$0f0f,$3030,$3333,$3c3c,$3f3f
+	dc.w $c0c0,$c3c3,$cccc,$cfcf,$f0f0,$f3f3,$fcfc,$ffff
+
+* QL font (96 glyphs x 10 rows, pixels in bits 7..2), from gfx/ (font).
+
+qg_font:
+	include "qlfont.inc"
+	even
+
+
+* *******************************************************
+* **												   **
+* ** QG_STRIP - COPY A MODE 8 LANE STRIP TO A BUFFER  **
+* **												   **
+* *******************************************************
+
+* Copies a strip kept as three separate byte lanes per row - green/flash
+* (even screen bytes), red/blue (odd screen bytes) and a mask with both
+* bits of each opaque pixel set - so that it can be scrolled by plain bit
+* shifts (ACTION SCROLL). Transparent pixels keep the buffer's contents.
+
+* Entry: A0 = strip: per row, D3 bytes of each lane (green, red, mask)
+*		 D0 = first QL row, D1 = rows - 1, D2 = first screen word column
+*		 D3 = bytes per lane row (= words copied)
+*		 D4/D5 = masks of the first/last word (edge pixels kept), A4 = buffer
+* Regs:  D0-D7/A0-A3 corrupt.
+
+	q_subr qg_strip,global
+
+	move.l qg_dirty_ptr,a1 ; changed rows
+	adda.w d0,a1
+	move.w d1,d6
+.mark:
+	st (a1)+
+	dbra d6,.mark
+	lsl.w #7,d0 ; first screen address
+	add.w d2,d0
+	add.w d2,d0
+	lea (a4,d0.w),a1
+	move.w d3,d6 ; D6 = offset of the mask lane
+	add.w d6,d6
+.row:
+	move.l a0,a2 ; A2 = strip, A3 = screen
+	move.l a1,a3
+	move.w d3,d7
+	subq.w #1,d7
+.word:
+	move.b (a2,d6.w),d2 ; mask word (opaque pixels)
+	beq.s .next
+	move.b d2,d0
+	lsl.w #8,d2
+	move.b d0,d2
+	cmpa.l a0,a2 ; first word ?
+	bne.s .last
+	and.w d4,d2
+.last:
+	tst.w d7 ; last word ?
+	bne.s .put
+	and.w d5,d2
+.put:
+	move.b (a2),d0 ; colour word
+	lsl.w #8,d0
+	move.b (a2,d3.w),d0
+	and.w d2,d0
+	not.w d2
+	and.w d2,(a3)
+	or.w d0,(a3)
+.next:
+	addq.l #1,a2
+	addq.l #2,a3
+	dbra d7,.word
+	adda.w d3,a0 ; next strip row
+	adda.w d6,a0
+	lea 128(a1),a1
+	dbra d1,.row
+	rts
+
+
+* *********************************************************
+* **													 **
+* ** QG_SPAN_COPY - COPY MODE 8 PIXELS BETWEEN BUFFERS	 **
+* **													 **
+* *********************************************************
+
+* Copies the rectangle (D0,D1)-(D2,D5) of buffer A4 from buffer A5, taking
+* each pixel from (x+D3, row+D4). Pixels whose source is off screen are
+* left unchanged. Any pixel phase (bit by bit, 2 bits per pixel per byte).
+
+* Entry: D0/D2 = first/last QL x (0..255), D1/D5 = first/last QL row,
+*		 D3/D4 = source x/row offset, A4 = destination, A5 = source
+* Regs:  D0-D7/A0-A1 corrupt.
+
+	q_subr qg_span_copy,global
+
+	movem.w d0/d2,-(sp) ; (sp) = first x, 2(sp) = last x
+.row:
+	cmp.w #255,d1 ; destination row on screen ?
+	bhi.s .next
+	move.w d1,d6 ; source row on screen ?
+	add.w d4,d6
+	cmp.w #255,d6
+	bhi.s .next
+	lsl.w #7,d6
+	lea (a5,d6.w),a1
+	move.l qg_dirty_ptr,a0 ; changed row
+	st (a0,d1.w)
+	move.w d1,d6
+	lsl.w #7,d6
+	lea (a4,d6.w),a0
+	move.w (sp),d7
+.px:
+	move.w d7,d6 ; source x
+	add.w d3,d6
+	cmp.w #255,d6
+	bhi.s .skip
+	move.w d6,d0 ; source pixel to phase 0
+	lsr.w #2,d0
+	add.w d0,d0
+	move.w (a1,d0.w),d2
+	and.w #3,d6
+	add.w d6,d6
+	lsl.w d6,d2
+	and.w #$c0c0,d2
+	move.w d7,d6 ; to the destination phase
+	and.w #3,d6
+	add.w d6,d6
+	lsr.w d6,d2
+	move.w #$c0c0,d0
+	lsr.w d6,d0
+	not.w d0
+	move.w d7,d6
+	lsr.w #2,d6
+	add.w d6,d6
+	and.w d0,(a0,d6.w)
+	or.w d2,(a0,d6.w)
+.skip:
+	addq.w #1,d7
+	cmp.w 2(sp),d7
+	ble.s .px
+.next:
+	addq.w #1,d1
+	cmp.w d5,d1
+	ble.s .row
+	addq.l #4,sp
+	rts
+
+
+* ******************************************************
+* **												  **
+* ** QG_MAPX / QG_MAPY - MAP ANY ST COORDINATE TO QL  **
+* **												  **
+* ******************************************************
+
+* Signed versions of the tables (sprites may start off screen).
+* QG_MAPX: D0 = floor(x * 4 / 5). QG_MAPY: D1 = ceil(y * 256 / 200).
+* Regs: only the result register changes.
+
+	q_subr qg_mapx,global
+
+	tst.w d0
+	bmi.s .neg
+	cmp.w #320+16,d0
+	bhi.s .neg
+	add.w d0,d0
+	move.l a0,-(sp)
+	lea qg_xmap,a0
+	move.w (a0,d0.w),d0
+	move.l (sp)+,a0
+	rts
+.neg:
+	ext.l d0
+	asl.l #2,d0
+	divs #5,d0
+	bpl.s .x
+	swap d0 ; negative: truncated towards zero, make it floor
+	tst.w d0
+	swap d0
+	beq.s .x
+	subq.w #1,d0
+.x:
+	rts
+
+	q_subr qg_mapy,global
+
+	tst.w d1
+	bmi.s .neg
+	cmp.w #200+8,d1
+	bhi.s .neg
+	add.w d1,d1
+	move.l a0,-(sp)
+	lea qg_ymap,a0
+	move.w (a0,d1.w),d1
+	move.l (sp)+,a0
+	rts
+.neg:
+	ext.l d1 ; -floor(-y * 256 / 200)
+	neg.l d1
+	asl.l #8,d1
+	divs #200,d1
+	neg.w d1
+	rts
+
+
+* ***********************************************
+* **										   **
+* ** QG_SPRITE - DRAW A SPRITE RECORD IN QL	   **
+* **										   **
+* ***********************************************
+
+* Draws the bitmap of sprite record A4 (SP_XPOS, SP_YPOS: ST coords;
+* DATA_PTR: QL bitmap) on buffer A5, clipped to the record's ST clip window
+* when CLIP_ME is set. Unless DONT_SAVE is set, the background is saved in
+* BUFFER_PTR and VIDEO_PTR / SP_WIDTH / SP_DEPTH describe it (word columns
+* and rows, as REMOVE_SPRITE expects).
+
+* Entry: A4 = sprite record, A5 = buffer, A6 = game variables
+* Exit:  D0 = 0 if nothing was drawn
+* Regs:  D0-D7/A0-A3 corrupt.
+
+	q_subr qg_sprite,global
+
+	move.l data_ptr(a4),a1
+	move.w 4(a1),qs_lane
+	move.w 6(a1),qs_h
+	move.w 8(a1),qs_w
+	move.w sp_xpos(a4),d0
+	bsr qg_mapx
+	move.w d0,qs_qx
+	move.w sp_ypos(a4),d1
+	bsr qg_mapy
+	move.w d1,qs_qy
+	moveq #0,d4 ; clip window (QL): D4 left, D5 right, D6 top, D7 bottom
+	move.w #255,d5
+	moveq #0,d6
+	move.w #255,d7
+	btst #clip_me,sp_flags(a4)
+	beq.s .window
+	move.w clip_left(a4),d0
+	bsr qg_mapx
+	cmp.w d4,d0
+	ble.s .c1
+	move.w d0,d4
+.c1:
+	move.w clip_right(a4),d0
+	addq.w #1,d0
+	bsr qg_mapx
+	subq.w #1,d0
+	cmp.w d5,d0
+	bge.s .c2
+	move.w d0,d5
+.c2:
+	move.w clip_top(a4),d1
+	bsr qg_mapy
+	cmp.w d6,d1
+	ble.s .c3
+	move.w d1,d6
+.c3:
+	move.w clip_bottom(a4),d1
+	addq.w #1,d1
+	bsr qg_mapy
+	subq.w #1,d1
+	cmp.w d7,d1
+	bge.s .window
+	move.w d1,d7
+.window:
+	move.w d4,qs_cl
+	move.w d5,qs_cr
+	move.w d4,d0
+	asr.w #2,d0
+	move.w d0,qs_cl_col
+	move.w d5,d0
+	asr.w #2,d0
+	move.w d0,qs_cr_col
+	move.w qs_qy,d0 ; rows: max(qy, top) .. min(qy + h - 1, bottom)
+	cmp.w d6,d0
+	bge.s .r0
+	move.w d6,d0
+.r0:
+	move.w qs_qy,d1
+	add.w qs_h,d1
+	subq.w #1,d1
+	cmp.w d7,d1
+	ble.s .r1
+	move.w d7,d1
+.r1:
+	sub.w d0,d1
+	bmi .none
+	move.w d0,qs_row0
+	move.w d1,qs_rows
+	move.w qs_qx,d0 ; word columns
+	move.w d0,d2
+	and.w #3,d2
+	add.w d2,d2
+	move.w d2,qs_shift ; 2 bits per pixel of phase
+	asr.w #2,d0
+	move.w d0,qs_col ; first column of the bitmap
+	move.w qs_w,d1 ; columns covered: (phase + width + 3) / 4
+	lsr.w #1,d2
+	add.w d2,d1
+	addq.w #3,d1
+	lsr.w #2,d1
+	add.w d0,d1
+	subq.w #1,d1 ; last column
+	move.w d4,d2 ; clip
+	asr.w #2,d2
+	cmp.w d2,d0
+	bge.s .k0
+	move.w d2,d0
+.k0:
+	move.w d5,d2
+	asr.w #2,d2
+	cmp.w d2,d1
+	ble.s .k1
+	move.w d2,d1
+.k1:
+	sub.w d0,d1
+	bmi .none
+	move.w d0,qs_col0
+	move.w d1,qs_cols
+	move.w qs_row0,d2 ; first screen word
+	lsl.w #7,d2
+	add.w d0,d0
+	add.w d0,d2
+	lea (a5,d2.w),a3 ; A3 = destination
+	move.l a3,video_ptr(a4) ; region drawn (also used by QG_REGION_SYNC)
+	move.w qs_cols,sp_width(a4)
+	move.w qs_rows,sp_depth(a4)
+	move.l a3,a0 ; changed rows
+	move.w qs_rows,d0
+	addq.w #1,d0
+	lsl.w #7,d0
+	ext.l d0
+	bsr qg_mark_addr
+	btst #dont_save,sp_flags(a4) ; save the background ?
+	bne.s .draw
+	move.l buffer_ptr(a4),a0
+	move.w qs_cols,d0 ; the save area may lie in a buffer
+	addq.w #1,d0
+	move.w qs_rows,d1
+	addq.w #1,d1
+	mulu d1,d0
+	add.l d0,d0
+	bsr qg_mark_addr
+	move.l a3,a1
+	move.w qs_rows,d7
+.save_row:
+	move.l a1,a2
+	move.w qs_cols,d6
+.save_word:
+	move.w (a2)+,(a0)+
+	dbra d6,.save_word
+	lea 128(a1),a1
+	dbra d7,.save_row
+.draw:
+	move.l data_ptr(a4),a1 ; first source row
+	move.w qs_row0,d0
+	sub.w qs_qy,d0
+	mulu qs_lane,d0
+	mulu #3,d0
+	lea 12(a1,d0.l),a1
+	move.w qs_rows,d7
+.row:
+	move.l a3,a0
+	move.w qs_col0,d5 ; D5 = column
+	move.w qs_cols,d6
+.word:
+	move.w d5,d4 ; source byte j = column - first column
+	sub.w qs_col,d4
+	move.w qs_lane,d2
+	bsr .lane ; mask
+	move.w d0,d3
+	beq.s .skip
+	move.w d3,d0 ; mask word = lane in both bytes
+	lsl.w #8,d3
+	or.w d0,d3
+	move.w d5,d0 ; clip edges
+	cmp.w qs_cl_col,d0
+	bne.s .ce
+	move.w qs_cl,d0
+	and.w #3,d0
+	add.w d0,d0
+	lea qg_lmask(pc),a2
+	and.w (a2,d0.w),d3
+.ce:
+	move.w d5,d0
+	cmp.w qs_cr_col,d0
+	bne.s .ce2
+	move.w qs_cr,d0
+	and.w #3,d0
+	add.w d0,d0
+	lea qg_rmask(pc),a2
+	and.w (a2,d0.w),d3
+.ce2:
+	adda.w qs_lane,a1 ; green/flash lane
+	bsr .lane
+	move.w d0,d1
+	lsl.w #8,d1
+	adda.w qs_lane,a1 ; red/blue lane
+	bsr .lane
+	or.w d0,d1
+	suba.w qs_lane,a1
+	suba.w qs_lane,a1
+	move.w (a0),d0 ; new = old ^ ((old ^ data) & mask)
+	eor.w d1,d0
+	and.w d3,d0
+	eor.w d0,(a0)
+.skip:
+	addq.l #2,a0
+	addq.w #1,d5
+	dbra d6,.word
+	move.w qs_lane,d0 ; next source row
+	mulu #3,d0
+	adda.w d0,a1
+	lea 128(a3),a3
+	dbra d7,.row
+	moveq #1,d0
+	rts
+.none:
+	moveq #0,d0
+	rts
+
+* Byte of a lane (A1) for output column j = D4 (0..), shifted right by the
+* phase: ((src[j-1] << 8) | src[j]) >> shift, src outside 0..lane-1 = 0.
+* Exit: D0.W = byte. Regs: D0, D2 corrupt.
+
+.lane:
+	moveq #0,d0
+	cmp.w qs_lane,d4
+	bhs.s .hi ; j >= lane (or negative): no current byte
+	move.b (a1,d4.w),d0
+.hi:
+	tst.w d4
+	ble.s .shift
+	move.w d4,d2
+	subq.w #1,d2
+	cmp.w qs_lane,d2
+	bhs.s .shift
+	move.b (a1,d2.w),d2
+	lsl.w #8,d2
+	or.w d2,d0
+.shift:
+	move.w qs_shift,d2
+	lsr.w d2,d0
+	and.w #$ff,d0
+	rts
+
+
+* *********************************************************
+* **													 **
+* ** QG_REGION_SYNC - COPY A SPRITE REGION TO ITS MIRRORS **
+* **													 **
+* *********************************************************
+
+* Copies the region VIDEO_PTR / SP_WIDTH / SP_DEPTH of sprite A4, which lies
+* in buffer A5, to the other game buffer when DUAL is non-zero, and to the
+* QL screen for every buffer that is on display.
+
+* Entry: A4 = sprite record, A5 = buffer, D0 = dual flag, A6 = variables
+* Regs:  D0-D3/A0-A2 corrupt.
+
+	q_subr qg_region_sync,global
+
+	move.l a5,d1
+	tst.w d0
+	beq.s .single
+	move.l d1,d2 ; other buffer
+	move.l flip_screen(a6),d3
+	eor.l d3,d2
+	bsr.s .copy
+	move.l d2,d3 ; on display ?
+	cmp.l qg_visible,d3
+	bne.s .single
+	move.l #ql_screen,d2
+	bsr.s .copy
+.single:
+	cmp.l qg_visible,d1
+	bne.s .done
+	move.l #ql_screen,d2
+	bsr.s .copy
+.done:
+	rts
+
+* Copy the region from buffer D1 to buffer D2 (D1-D2 kept).
+
+.copy:
+	move.l video_ptr(a4),a0
+	move.l a0,a1
+	suba.l d1,a1
+	adda.l d2,a1
+	move.l a0,-(sp) ; changed rows of the destination
+	move.l a1,a0
+	moveq #0,d0
+	move.w sp_depth(a4),d0
+	addq.w #1,d0
+	lsl.l #7,d0
+	bsr qg_mark_addr
+	move.l (sp)+,a0
+	move.w sp_depth(a4),d3
+.crow:
+	movem.l a0/a1,-(sp)
+	move.w sp_width(a4),d0
+.cword:
+	move.w (a0)+,(a1)+
+	dbra d0,.cword
+	movem.l (sp)+,a0/a1
+	lea 128(a0),a0
+	lea 128(a1),a1
+	dbra d3,.crow
+	rts
+
+
+* ---- DATA ----
+
+* ST colour ($0RGB, 3 bits each, index r*64+g*8+b) -> QL colour, generated
+* by build.py (build/qlpalmap.inc) so it can be tuned without touching code.
+
+qg_st_to_ql:
+	include "qlpalmap.inc"
+	even
+
+* Number of words of temporaries - 1 (for QL_VBL).
+
+	xdef qg_temps_count
+qg_temps_count:
+	dc.w (qg_temps_end-qg_temps)/2-1
+
+* The game palette (COCKPIT.PC1), used until the first XBIOS Setpalette.
+
+qg_default_pal:
+	dc.w $000,$444,$222,$730,$707,$770,$600,$470
+	dc.w $350,$230,$457,$236,$016,$000,$000,$777
+
+
+	section qlbss,bss
+
+	xdef qg_frames,qg_xmap,qg_ymap,qg_colw,qg_qcol,qg_visible,qg_target,qg_mirror
+
+qg_xmap: ds.w 320+17 ; ST x -> QL x
+qg_ymap: ds.w 200+9 ; ST y -> first QL row
+qg_colw: ds.w 16+1 ; ST colour index -> solid QL word (+ guard)
+qg_qcol: ds.b 16 ; ST colour index -> QL colour
+qg_pal_src: ds.l 1 ; palette being converted
+qg_visible: ds.l 1 ; QL buffer on display (copy mode; -1 with the dual screen)
+qg_sysv: ds.l 1 ; system variables (dual screen), else 0
+qg_full_ctr: ds.w 1 ; shows until the next whole copy
+qg_frames: ds.l 1 ; frames shown
+qg_dirty1: ds.b 256 ; changed rows: game buffer 1
+qg_dirty2: ds.b 256 ; game buffer 2
+qg_dirty_none: ds.b 256 ; anything else (ignored)
+qg_target: ds.l 1 ; QL buffer being drawn
+qg_mirror: ds.l 1 ; $20000 when the target is on display
+	xdef qg_temps,qg_temps_end
+qg_temps: ; temporaries, saved around the 50 Hz interrupt (QL_VBL)
+qg_lm: ds.w 1 ; QG_FILL left edge mask
+qg_cx0: ds.w 1 ; QG_CHAR cell
+qg_cy0: ds.w 1
+qg_cx1: ds.w 1
+qg_cy1: ds.w 1
+qg_cink: ds.w 1
+qs_lane: ds.w 1 ; QG_SPRITE: bytes per lane
+qs_h: ds.w 1 ; QL rows of the bitmap
+qs_w: ds.w 1 ; QL pixels of the bitmap
+qs_qx: ds.w 1 ; QL position
+qs_qy: ds.w 1
+qs_cl: ds.w 1 ; clip window, QL pixels
+qs_cr: ds.w 1
+qs_cl_col: ds.w 1 ; clip window, word columns
+qs_cr_col: ds.w 1
+qs_row0: ds.w 1 ; visible rows
+qs_rows: ds.w 1
+qs_col: ds.w 1 ; first column of the bitmap
+qs_col0: ds.w 1 ; visible columns
+qs_cols: ds.w 1
+qs_shift: ds.w 1 ; phase shift in bits
+qg_rm: ds.w 1 ; QG_FILL right edge mask
+qg_dirty_ptr: ds.l 1 ; changed row flags of the buffer being drawn
+qg_temps_end:

@@ -23,7 +23,7 @@
 
 	xref fx,disp_message,check_inflight,random,start_peel_off
 	xref release_cargo,random,rand,alloc_object,create_object,line,copy_object
-	xref short_equip,find_table,str_copy,str_cat,monst,orbit,vector_pos
+	xref short_equip,find_table,str_copy,str_cat,orbit,vector_pos
 	xref random_direction,move_object,calc_distance,magnitude_table,sqrt
 	xref local_x_rotate,local_z_rotate,calc_yvector,start_run_off
 

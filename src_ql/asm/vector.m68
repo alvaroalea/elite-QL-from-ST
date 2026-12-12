@@ -17,7 +17,7 @@
 	include "macros.m68"
 
 	xref disp_message,fx,check_missile,magnitude_table,c_line
-	xref draw_explosion,draw_point,monst,solid_polygon,sqrt,c_solid_polygon
+	xref draw_explosion,draw_point,solid_polygon,sqrt,c_solid_polygon
 	xref set_colour,this_panel
 
 * ---- LOCAL CONSTANTS ----

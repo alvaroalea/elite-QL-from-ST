@@ -21,6 +21,15 @@
 	xref joystick,set_climb_angles,world_x_rotate,set_roll_angles,read_key
 	xref world_z_rotate,start_fade,restore_state,disk,status,random,wait
 	xref clear_objects,alloc_object,print_string
+	xref qg_rows_save,qg_rows_load,qg_draw ; QL
+
+* QL: cached copyright lines of TUMBLE_LETTERS (ST rows 8 and 14*8, one
+* character row each), QL rows and size of each band.
+
+tc_row0: equ (1*8*256+199)/200
+tc_row1: equ (14*8*256+199)/200
+tc_rows: equ (2*8*256+199)/200-tc_row0
+tc_bytes: equ ((x_left+x_size)*4/5/4-(x_left*4/5+3)/4)/2*4
 
 * ---- LOCAL CONSTANTS ----
 
@@ -430,6 +439,7 @@ q_attract_m68_40:
 
 	q_subr tumble_letters
 
+	sf ql_tcache_ok ; QL: copyright lines not cached yet
 	q_loop 1,48 ; loop 48 times
 	q_push d7
 	jsr clear_image ; clear screen image
@@ -465,10 +475,36 @@ q_attract_m68_48:
 	lea obj_len(a5),a5 ; next object
 	bra q_attract_m68_45
 q_attract_m68_46:
+	tst.b ql_tcache_ok ; QL: lines already printed once ?
+	bne.s q_attract_m68_ql1
 	lea text4(pc),a0 ; display copyright messages
 	jsr print_string
 	lea text2(pc),a0
 	jsr print_string
+	move.l scr_base(a6),a4 ; QL: keep the two text bands (black
+	move.w #tc_row0,d0 ; paper: printing them right after the
+	moveq #tc_rows,d1 ; window clear is the same as copying them)
+	lea ql_tcache,a1
+	jsr qg_rows_save
+	move.w #tc_row1,d0
+	moveq #tc_rows,d1
+	lea ql_tcache+tc_rows*tc_bytes,a1
+	jsr qg_rows_save
+	st ql_tcache_ok
+	bra.s q_attract_m68_ql2
+q_attract_m68_ql1:
+	move.l a3,-(sp) ; QL: copy the cached text bands
+	lea qg_rows_load,a3
+	move.w #tc_row0,d0
+	moveq #tc_rows,d1
+	lea ql_tcache,a1
+	jsr qg_draw
+	move.w #tc_row1,d0
+	moveq #tc_rows,d1
+	lea ql_tcache+tc_rows*tc_bytes,a1
+	jsr qg_draw
+	move.l (sp)+,a3
+q_attract_m68_ql2:
 	jsr draw_all ; actually draw all the objects
 	jsr update_inst ; update instruments
 	jsr swap_screen ; swap screens
@@ -588,3 +624,9 @@ text2: dc.b c_cursor,6,14*8,c_colour,lgt_green,black,96
 text3:
 	dc.b "Press any key for mission",0
 text4: dc.b c_cursor,11,1*8,c_colour,yellow,black,96,'(c) Bell & Braben',0
+
+	section qlbss,bss
+
+ql_tcache: ds.b 2*tc_rows*tc_bytes ; QL: cached copyright lines
+ql_tcache_ok: ds.b 1
+	even

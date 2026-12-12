@@ -1,12 +1,12 @@
 	include "common.def"
 ; Converted from ELITE.M68 in resources/elite_atarist_source.zip.
-;  @@@@   @@@@@@		 @@@@@@@ @@@@	  @@@@@@  @@@@@@ @@@@@@@
-; @@  @@  @ @@ @		  @@   @  @@		@@	  @ @@ @  @@   @
-; @@		@@			  @@ @	  @@		@@		@@	  @@ @
-;  @@@@ 	@@			  @@@@	  @@		@@		@@	  @@@@
-;	  @@	@@			  @@ @	  @@   @	@@		@@	  @@ @
-; @@  @@	@@			  @@   @  @@  @@	@@		@@	  @@   @
-;  @@@@    @@@@ 		 @@@@@@@ @@@@@@@  @@@@@@   @@@@  @@@@@@@
+;  @@@@   @@@@		 @@@@@@@ @@@@	  @@@@@@  @@@@@@ @@@@@@@
+; @@  @@   @@ 		  @@   @  @@		@@	  @ @@ @  @@   @
+; @@  @@   @@		  @@ @	  @@		@@		@@	  @@ @
+; @@  @@   @@		  @@@@	  @@		@@		@@	  @@@@
+; @@  @@   @@		  @@ @	  @@   @	@@		@@	  @@ @
+; @@ @@    @@		  @@   @  @@  @@	@@		@@	  @@   @
+;  @@@@@  @@@@@@@	 @@@@@@@ @@@@@@@  @@@@@@   @@@@  @@@@@@@
 
 ; Welcome aboard this Cobra Mk III trading and combat craft. The ship  has
 ; been supplied to you by Faulcon deLacy Spaceways, by arrangements with the
@@ -26,6 +26,7 @@
 ;	4. Additionally to the registers listed, all subroutines corrupts the
 ;	   status flags unless specified otherwise.
 
+; Sinclair QL Version 0.1 22th September 2026
 ; Atari ST Version 1.0 15th March 1988
 
 ; Copyright (c) 1988 Mr. Micro and Firebird Software.
@@ -59,15 +60,7 @@
 
 	q_global elite
 
-	q_push.l #1 ; in user mode ?
-	q_bdos s_mode,6
-	tst.l d0
-; Quelo: 	if <eq> then.s							yes
-	bne.s q_elite_m68_1
-	clr.l -(sp) ; switch to supervisor mode
-	q_bdos s_mode,6
-q_elite_m68_1:
-	jsr initialise ; initialise program
+	jsr initialise ; initialise program (QL: runs as a QDOS job in user mode)
 q_elite_m68_3:
 	jsr attract ; display attract screen
 q_elite_m68_5:

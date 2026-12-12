@@ -16,6 +16,7 @@
 	include "macros.m68"
 
 	xref increase_speed,decrease_speed,torus,roll_left,roll_right,climb,dive
+	xref ql_keyscan,qg_mapy,qg_draw_on,qg_strip,qg_ink_word,qg_nib,qg_font ; QL
 	xref fire,read_key,fx,launch,front_view,buy_cargo,rear_view,sell_cargo
 	xref left_view,equip_ship,right_view,joystick,print_string
 	xref clear_input,print_centre,wait_key,market_prices,disk,data,inventory
@@ -25,6 +26,17 @@
 	xref jammer_toggle,magnification,text_blatt,disp_message,hide_cursor
 	xref restore_cursor,cancel_angles,hacker,start_galactic,fire_retros
 	xref check_inflight,str_copy,str_cat,build_number,text_colour,str_len
+
+* QL: the credits scroll as a Mode 8 strip of three byte lanes per row
+* (green, red/blue, mask; see QLGFX QG_STRIP), shifted 2 pixels per frame.
+
+sc_bytes: equ 56 ; bytes per lane row (224 pixels: 208 shown + new character)
+sc_row: equ 3*sc_bytes ; bytes per strip row
+sc_rows: equ 10 ; rows (QL font height)
+sc_words: equ 52 ; screen words shown (QL x 24..231)
+sc_column: equ 6 ; first screen word column (QL x 24)
+sc_cell: equ sc_words ; lane byte where each new character is drawn
+sc_chars: equ (sc_words*4+5)/6 ; characters across the strip
 
 * Mouse movement threshold limits.
 
@@ -92,7 +104,7 @@ scroll_text: rs.b 384 ; buffer of text to scroll on
 scroll_ptr: rs.l 1 ; ptr: next character to scroll
 scroll_pos: rs.w 1 ; position of scroll
 spaces_left: rs.w 1 ; # spaces left on the end
-buffer: rs.b (no_cols+2)*4*8 ; screen scroll buffer
+buffer: rs.b sc_row*sc_rows ; screen scroll buffer (QL: Mode 8 lanes)
 scrolling: rs.w 1 ; flag: message scrolling
 
 	q_end_vars action
@@ -117,6 +129,7 @@ scrolling: rs.w 1 ; flag: message scrolling
 
 	q_subr check_keys,global
 
+	jsr ql_keyscan ; QL: read the keyboard matrix (once per frame)
 	tst controls_locked(a6) ; controls locked ?
 ; Quelo: 	if <eq> then						no
 	bne q_action_m68_1
@@ -493,7 +506,7 @@ q_action_m68_48:
 	lea text10(pc),a1
 	jsr str_cat
 	lea buffer(a6),a0 ; clear buffer
-	q_loop 1,(no_cols+2)*4*8/4
+	q_loop 1,sc_row*sc_rows/4
 	clr.l (a0)+
 	q_next 1
 	lea scroll_text(a6),a0 ; set next character pointer
@@ -559,58 +572,43 @@ q_action_m68_52:
 	bne.s q_action_m68_53
 	bsr get_next_char ; get the next character
 q_action_m68_53:
-	lea buffer+no_cols*4(a6),a0 ; point to last character
-	q_loop 1,8 ; loop for each pixel line
-	q_loop 2,d6,2 ; scroll x 2
-	q_push.l a0
-	q_loop 3,d5,4 ; scroll four planes
-	q_push.l a0
-	q_loop 4,d4,(no_cols/2+1) ; loop for each word
-	roxl (a0)
-	subq.l #8,a0
-	q_next 4,d4
-	q_pop.l a0 ; next plane
-	addq.l #2,a0
-	q_next 3,d5
-	q_pop.l a0 ; scroll again
-	q_next 2,d6
-	lea (no_cols+2)*4(a0),a0 ; next line
-	q_next 1
+	lea buffer(a6),a0 ; QL: shift every lane row 2 pixels
+	move #sc_rows*3-1,d7 ; (4 bits) to the left
+q_action_m68_54:
+	moveq #sc_bytes/4-2,d6
+q_action_m68_57:
+	move.l (a0),d0
+	lsl.l #4,d0
+	move.b 4(a0),d1
+	lsr.b #4,d1
+	or.b d1,d0
+	move.l d0,(a0)+
+	dbra d6,q_action_m68_57
+	move.l (a0),d0 ; last long: blank pixels enter
+	lsl.l #4,d0
+	move.l d0,(a0)+
+	dbra d7,q_action_m68_54
 	q_dec scroll_pos(a6) ; on scroll position used
 	clr flyback(a6) ; wait for flyback
 q_action_m68_55:
 	tst flyback(a6)
 	beq q_action_m68_55
 q_action_m68_56:
-	move.l scr_base(a6),d0 ; calculate screen address
-	move.l flip_screen(a6),d7
-	eor.l d7,d0
-	add #(y_top+y_size-10)*160+x_left/2,d0
-	move.l d0,a1
-	lea buffer(a6),a0 ; blatt scroll line to window
-	q_loop 1,8 ; loop for each pixel line
-	q_push.l a0
-	q_push.l a1
-	q_loop 2,d6,no_cols/2 ; loop for each word
-	move (a0),d0 ; build mask
-	or 2(a0),d0
-	or 4(a0),d0
-	or 6(a0),d0
-	not d0
-	q_loop 3,d5,4 ; loop for each plane
-	move (a1),d1 ; clear current setting
-	and d0,d1
-	or (a0)+,d1 ; plot pixels
-	move d1,(a1)+
-	q_next 3,d5 ; next plane
-	q_next 2,d6 ; next word across
-	q_pop.l a1 ; next pixel line
-	q_pop.l a0
-	lea (no_cols+2)*4(a0),a0
-	lea 160(a1),a1
-	q_next 1
-
-	q_ret return
+	move #y_top+y_size-10,d1 ; QL row of the scroll line
+	jsr qg_mapy
+	move d1,d0
+	moveq #sc_rows-1,d1
+	moveq #sc_column,d2
+	moveq #sc_bytes,d3
+	move #$3f3f,d4 ; keep QL x 24 (frame)
+	move #$f0f0,d5 ; keep QL x 230..231 (frame)
+	lea buffer(a6),a0
+	move.l scr_base(a6),d7 ; draw on the screen on display
+	move.l flip_screen(a6),d6
+	eor.l d6,d7
+	move.l d7,a5
+	lea qg_strip,a3
+	jmp qg_draw_on
 
 
 * ************************************************
@@ -620,7 +618,7 @@ q_action_m68_56:
 * ************************************************
 
 * Draws the next character from the scroll text (or the trailing spaces)
-* into the scroll buffer.
+* into the scroll buffer: QL font glyph, orange ink on opaque black paper.
 
 * Entry: None
 * Exit:  None
@@ -630,22 +628,19 @@ q_action_m68_56:
 
 	q_subr get_next_char
 
-	moveq #orange,d0 ; set text colour
-	moveq #black,d1
-	jsr text_colour
 	tst spaces_left(a6) ; scrolling trailing spaces ?
 ; Quelo: 	if <eq> then.s						no
-	bne.s q_action_m68_57
+	bne.s q_action_m68_60
 	move.l scroll_ptr(a6),a0 ; get next character from text
 	move.b (a0)+,d0
 	move.l a0,scroll_ptr(a6)
 	tst.b (a0) ; end of text ?
 ; Quelo: 		if <eq> then.s					yes
 	bne.s q_action_m68_59
-	move #no_cols,spaces_left(a6)
+	move #sc_chars,spaces_left(a6)
 q_action_m68_59:
 	bra.s q_action_m68_58
-q_action_m68_57:
+q_action_m68_60:
 	q_dec spaces_left(a6) ; draw a space
 ; Quelo: 		if <eq> then.s
 	bne.s q_action_m68_61
@@ -653,31 +648,52 @@ q_action_m68_57:
 q_action_m68_61:
 	move.b #' ',d0
 q_action_m68_58:
-	and #255,d0 ; index into character set
-	asl #3,d0
-	move.l charset_ptr(a6),a0
-	lea 0(a0,d0),a0
-	move.l ink_ptr(a6),a1 ; get ink and paper pointers
-	move.l paper_ptr(a6),a2
-	lea buffer+no_cols*4(a6),a3 ; fetch text screen address
-	q_loop 1,d7,8 ; 8 pixel lines deep
-	move.b (a0)+,d0 ; get next data byte
-	move d0,d1 ; build paper mask
-	not d1
-	q_loop 2,d6,4 ; loop for each plane
-	move.b d0,d2 ; build ink byte
-	and.b (a1)+,d2
-	move.b d1,d3 ; build paper byte
-	and.b (a2)+,d3
-	or.b d2,d3 ; combine ink and paper
-	move.b d3,(a3) ; store in buffer
-	addq #2,a3 ; next plane
-	q_next 2,d6
-	lea (no_cols+2)*4-8(a3),a3 ; next pixel line
-	subq.l #4,a1
-	subq.l #4,a2
+	and #255,d0 ; index into the QL font (32..127)
+	sub #32,d0
+	cmp #95,d0
+	bls.s q_action_m68_62
+	moveq #0,d0 ; anything else: space
+q_action_m68_62:
+	mulu #10,d0
+	lea qg_font,a2
+	adda.w d0,a2 ; A2 = glyph (pixels in bits 7..2)
+	moveq #orange,d0 ; ink lanes
+	jsr qg_ink_word
+	move d0,d5 ; D5 = red/blue lane
+	lsr #8,d0
+	move d0,d4 ; D4 = green lane
+	lea qg_nib,a1
+	lea buffer+sc_cell(a6),a3
+	q_loop 1,d7,sc_rows ; each pixel line
+	moveq #0,d1
+	move.b (a2)+,d1
+	move d1,d2 ; pixels 0..3
+	lsr #4,d2
+	add d2,d2
+	move (a1,d2),d2
+	move.b d2,d3
+	and.b d4,d3
+	move.b d3,(a3)
+	move.b d2,d3
+	and.b d5,d3
+	move.b d3,sc_bytes(a3)
+	move.b #$ff,2*sc_bytes(a3) ; opaque
+	and #$0c,d1 ; pixels 4..5
+	add d1,d1
+	move (a1,d1),d2
+	move.b d2,d3
+	and.b d4,d3
+	move.b d3,1(a3)
+	move.b d2,d3
+	and.b d5,d3
+	move.b d3,sc_bytes+1(a3)
+	move.b #$f0,2*sc_bytes+1(a3)
+	clr 2(a3) ; nothing after the character
+	clr sc_bytes+2(a3)
+	clr 2*sc_bytes+2(a3)
+	lea sc_row(a3),a3
 	q_next 1,d7
-	move #4,scroll_pos(a6) ; scroll in two pixel jumps
+	move #3,scroll_pos(a6) ; three 2-pixel steps per 6-pixel cell
 
 	q_ret
 
@@ -768,12 +784,12 @@ text2: dc.b c_ink,pulse,'** PAUSED **',0
 text3: dc.b $00,$00
 text4: dc.b 'Press ''H'' to confirm',0
 text5: dc.b 'Inter-Galaxy Jump Aborted',0
-text6: dc.b 'Atari ST Elite Version 1.3        '
+text6: dc.b 'Sinclair QL Elite Version 0.1        '
 	dc.b 'You have scored ',0
 text7: dc.b ' points and have been playing for ',0
 text8: dc.b ' days, ',0
 text9: dc.b ' hours and ',0
 text10: dc.b ' minutes.        '
-	dc.b 'Atari ST Conversion by Rob Nicholson of Mr. Micro Ltd.        '
+	dc.b 'Sinclair QL Conversion by A Alea.        '
 	dc.b 'With Assistance From Gary Patchen.        '
 	dc.b 'All Graphix by James McDermott.        ',0

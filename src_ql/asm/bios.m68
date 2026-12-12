@@ -15,11 +15,14 @@
 * Designed and coded by Rob Nicholson.
 
 	include "macros.m68"
+
+	xref ql_set_palette ; QL
 	include "bitlist.m68"
 
-	xref dot_to_addr,fx,clear_command,divide_by_10,remove_sprite
+	xref fx,clear_command,divide_by_10,remove_sprite
+	xref st_frclock,qg_show,ql_keyscan,qg_char,qg_draw ; QL
 	xref draw_screen,xor,kill_sprites,set_colour,textscr
-	xref find_bitmap,put_bitmap,draw_sprite,monst,blank_screen,random
+	xref find_bitmap,put_bitmap,draw_sprite,blank_screen,random
 
 * ---- LOCAL CONSTANTS ----
 
@@ -106,63 +109,22 @@ use_keypad: rs.w 1 ; flag: use numeric keypad
 	move.l (a0,d0),a0
 	jmp (a0) ; execute routine and exit
 q_bios_m68_1:
-	asl #3,d0 ; index into character set
-	move.l charset_ptr(a6),a0
-	lea 0(a0,d0),a0
-	move.l ink_ptr(a6),a1 ; get ink and paper pointers
-	move.l paper_ptr(a6),a2
-	move.l text_addr(a6),a3 ; fetch text screen address
-	tst.l (a2) ; paper #0 ?
-; Quelo: 	if <ne> then.s						no
-	beq.s q_bios_m68_3
-	q_loop 1,d7,8 ; 8 pixel lines deep
-	move.b (a0)+,d0 ; get next data byte
-	move d0,d1 ; build paper mask
-	not d1
-	q_loop 2,d6,4 ; loop for each plane
-	move.b d0,d2 ; build ink byte
-	and.b (a1)+,d2
-	move.b d1,d3 ; build paper byte
-	and.b (a2)+,d3
-	or.b d2,d3 ; combine ink and paper
-	move.b d3,(a3) ; store in VRAM
-	addq #2,a3 ; next plane
-	q_next 2,d6
-	add #160-2*4,a3 ; next pixel line
-	subq.l #4,a1
-	subq.l #4,a2
-	q_next 1,d7
-	bra.s q_bios_m68_4
-q_bios_m68_3:
-	q_loop 1,d7,8 ; 8 pixel lines deep
-	move.b (a0)+,d0 ; get next data byte
-	move.b d0,d1 ; build clear mask
-	not.b d1
-	q_loop 2,d6,4 ; loop for each plane
-	and.b d1,(a3) ; mask out current setting
-	move.b d0,d2 ; plot pixels
-	and.b (a1)+,d2
-	or.b d2,(a3)
-	addq #2,a3 ; next plane
-	q_next 2,d6
-	add #160-2*4,a3 ; next pixel line
-	subq.l #4,a1
-	q_next 1,d7
-q_bios_m68_4:
-	btst.b #0,text_addr+3(a6) ; advance to next character
-; Quelo: 	if <eq> then
-	bne q_bios_m68_5
-	addq #1,text_addr+2(a6)
-	bra.s q_bios_m68_6
-q_bios_m68_5:
-	addq #7,text_addr+2(a6)
-q_bios_m68_6:
+	move.l d4,-(sp) ; QL: draw the character in the QL buffer(s)
+	move column(a6),d1
+	asl #3,d1
+	move row(a6),d2
+	move text_ink(a6),d3
+	move text_paper(a6),d4
+	move.l a3,-(sp)
+	lea qg_char,a3
+	jsr qg_draw
+	move.l (sp)+,a3
+	move.l (sp)+,d4
 	q_inc column(a6) ; ++column
 	cmp #40,column(a6) ; end of line ?
 ; Quelo: 	if <eq> then.s						yes
 	bne.s q_bios_m68_7
-	add #160*7,text_addr+2(a6) ; next line
-	clr column(a6)
+	clr column(a6) ; next line
 	addq #8,row(a6)
 q_bios_m68_7:
 
@@ -433,25 +395,13 @@ q_bios_m68_7:
 * Entry:  D0 = column (0..39)
 *		  D1 = pixel row (0..199)
 
-* Regs:   D0 and D1 corrupt
-* Subr:   DOT_TO_ADDR
+* Regs:   None (QL: the address is worked out when a character is drawn)
+* Subr:   None
 
 	q_subr locate,global
 
-	q_push.l a0 ; save registers
-	q_push.w d2
 	move d0,column(a6) ; save column and row
 	move d1,row(a6)
-	asl #3,d0 ; calculate screen address
-	jsr dot_to_addr
-	btst #0,column+1(a6)
-; Quelo: 	if <ne> then
-	beq q_bios_m68_9
-	q_inc a0
-q_bios_m68_9:
-	move.l a0,text_addr(a6)
-	q_pop.w d2 ; restore registers
-	q_pop.l a0
 
 	q_ret
 
@@ -603,20 +553,13 @@ q_bios_m68_24:
 *		  D1 = paper colour (0..15)
 * Exit:   None
 
-* Regs:   D0,D1,A0,A1 corrupt.
+* Regs:   None (the ST also corrupted D0,D1,A0,A1)
 * Subr:   None
 
 	q_subr text_colour,global
 
-	move d0,text_ink(a6) ; save colours
+	move d0,text_ink(a6) ; save colours (QL: QG_CHAR reads them)
 	move d1,text_paper(a6)
-	asl #2,d0 ; calculate ink pointer into masks
-	lea char_colour_masks,a0
-	lea 0(a0,d0),a1
-	move.l a1,ink_ptr(a6)
-	asl #2,d1 ; calculate paper pointer into masks
-	lea 0(a0,d1),a1
-	move.l a1,paper_ptr(a6)
 
 	q_ret
 
@@ -756,9 +699,9 @@ q_bios_m68_38:
 	q_subr wait,global
 
 	q_hclr d0 ; add to current value of clock
-	add.l frclock,d0
+	add.l st_frclock,d0 ; QL: frame clock kept by QLOS
 q_bios_m68_45:
-	cmp.l frclock,d0 ; value
+	cmp.l st_frclock,d0 ; value
 	bne q_bios_m68_45
 q_bios_m68_46:
 
@@ -1040,6 +983,7 @@ q_bios_m68_61:
 
 	q_subr read_key,global
 
+	jsr ql_keyscan ; QL: read the keyboard matrix (once per frame)
 	move key_used(a6),d0 ; anything in the buffer ?
 ; Quelo: 	if <ne> then.s						yes
 	beq.s q_bios_m68_65
@@ -1162,9 +1106,9 @@ q_bios_m68_72:
 	lea temp_spr(a6),a4 ; position keypad
 	movem d3/d4,sp_xpos(a4)
 	move.l scr_base(a6),d0 ; use 1/2 way down other screen
-	add #16384,d0
-	move.l flip_screen(a6),d1
-	eor.l d1,d0
+	move.l flip_screen(a6),d1 ; QL: other buffer first, then + 16384
+	eor.l d1,d0 ; (the ST screens were 32 KB aligned)
+	add.l #16384,d0
 	move.l d0,buffer_ptr(a4)
 	moveq #bit_keypad,d0 ; find keypad bitmap
 	jsr find_bitmap
@@ -1370,9 +1314,9 @@ q_bios_m68_96:
 	bsr hide_cursor ; hide the cursor
 	lea temp_spr(a6),a4 ; use other screen for buffer
 	move.l scr_base(a6),d0
-	add #16384,d0
-	move.l flip_screen(a6),d1
-	eor.l d1,d0
+	move.l flip_screen(a6),d1 ; QL: other buffer first, then + 16384
+	eor.l d1,d0 ; (the ST screens were 32 KB aligned)
+	add.l #16384,d0
 	move.l d0,buffer_ptr(a4)
 	moveq #bit_confirm,d0 ; find error box bitmap
 	jsr find_bitmap
@@ -1383,6 +1327,7 @@ q_bios_m68_96:
 	lea confirm_table(pc),a0 ; initialise cursor
 	bsr init_cursor
 q_bios_m68_97:
+	jsr ql_keyscan ; QL: keys and mouse are read here, not in an interrupt
 	tst button_pressed(a6)
 	beq q_bios_m68_97
 q_bios_m68_98:
@@ -1681,10 +1626,10 @@ q_bios_m68_103:
 	move #174,d1
 	jsr put_bitmap
 q_bios_m68_105:
-	move.b scr_base+1(a6),vram_base+0 ; set screen base address
-	move.b scr_base+2(a6),vram_base+2
-	pea textscr+2 ; define palette
-	q_ext_bios setpalette,6
+	move.l scr_base(a6),d0 ; QL: display this buffer
+	jsr qg_show
+	lea textscr+2,a0 ; define palette
+	jsr ql_set_palette ; QL: XBIOS Setpalette
 	clr stop_cycle(a6) ; allow colour cyling
 	moveq #white,d0 ; print in white
 	moveq #trans,d1
@@ -1809,9 +1754,9 @@ q_bios_m68_109:
 	bsr hide_cursor ; hide the cursor
 	lea temp_spr(a6),a4 ; use other screen for buffer
 	move.l scr_base(a6),d0
-	add #16384,d0
-	move.l flip_screen(a6),d1
-	eor.l d1,d0
+	move.l flip_screen(a6),d1 ; QL: other buffer first, then + 16384
+	eor.l d1,d0 ; (the ST screens were 32 KB aligned)
+	add.l #16384,d0
 	move.l d0,buffer_ptr(a4)
 	moveq #bit_error_box,d0 ; find error box bitmap
 	jsr find_bitmap
@@ -1873,6 +1818,7 @@ q_bios_m68_112:
 	lea error_table(pc),a0 ; initialise cursor
 	bsr init_cursor
 q_bios_m68_121:
+	jsr ql_keyscan ; QL: keys and mouse are read here, not in an interrupt
 	tst button_pressed(a6)
 	beq q_bios_m68_121
 q_bios_m68_122:
@@ -1923,27 +1869,6 @@ control_codes:
 	dc.l return ; 29
 	dc.l return ; 30
 	dc.l return ; 31
-
-* Table of colours masks for the character print routine.
-
-char_colour_masks:
-
-	dc.b $00,$00,$00,$00 ; ;0
-	dc.b $ff,$00,$00,$00 ; ;1
-	dc.b $00,$ff,$00,$00 ; ;2
-	dc.b $ff,$ff,$00,$00 ; ;3
-	dc.b $00,$00,$ff,$00 ; ;4
-	dc.b $ff,$00,$ff,$00 ; ;5
-	dc.b $00,$ff,$ff,$00 ; ;6
-	dc.b $ff,$ff,$ff,$00 ; ;7
-	dc.b $00,$00,$00,$ff ; ;8
-	dc.b $ff,$00,$00,$ff ; ;9
-	dc.b $00,$ff,$00,$ff ; ;A
-	dc.b $ff,$ff,$00,$ff ; ;B
-	dc.b $00,$00,$ff,$ff ; ;C
-	dc.b $ff,$00,$ff,$ff ; ;D
-	dc.b $00,$ff,$ff,$ff ; ;E
-	dc.b $ff,$ff,$ff,$ff ; ;F
 
 * Icon coords at the bottom of the text screens.
 

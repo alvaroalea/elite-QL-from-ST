@@ -1,9 +1,16 @@
-"""Build the original Atari ST Elite with native Windows vasm and vlink (Python 3.10+)."""
+"""Build the Sinclair QL port of the original Atari ST Elite (Python 3.10+).
+
+Game modules: vasm + vlink (bundled in the root tools folder), linked twice at two
+different bases to derive the relocation table. Host: XTC68 qcc (from PATH, or --qcc).
+Disk image: qltools (from PATH, or --qltools).
+
+Outputs: output_ql/<name>/ (QDOS files) and output_ql/<name>.img (720 KB QL floppy).
+"""
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -11,34 +18,39 @@ import struct
 import subprocess
 import sys
 
-from tools.make_disk import make_disk, verify_disk
+sys.dont_write_bytecode = True  # keep tools/ free of __pycache__
+sys.path.insert(0, str(Path(__file__).resolve().parent / 'tools'))
+import qlassets  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent
 TOOLS = ROOT.parent / 'tools'
 BUILD = ROOT / 'build'
-OUTPUT = ROOT.parent / 'output_orig'
-GAME = OUTPUT / 'ELITE'
-ORIGIN = 0x12000
-LOADER_ORIGIN = 0x11e00
-ASSET_NAMES = ('BITMAPS.IMG', 'COCKPIT.PC1', 'TEXTSCR.PC1', 'TEXTURE.PC1',
-               'LOGO.PC1', 'TITLE.PC1', 'DCOS.DAT', 'DSIN.DAT')
+OUTPUT = ROOT.parent / 'output_ql'
+WIN = os.name == 'nt'
+BASES = (0x10000000, 0x20000000)
+ASSET_FILES = {  # QDOS name used by the game -> source copied unchanged from assets/
+    'dcos_dat': 'DCOS.DAT', 'dsin_dat': 'DSIN.DAT',
+}
+SCREEN_FILES = {'cockpit_pc1': 'cockpit', 'textscr_pc1': 'textscr', 'texture_pc1': 'texture',
+                'logo_pc1': 'logo'}  # converted by tools/qlassets.py (gfx/ workflow)
 FLAGS = ['-m68000', '-no-opt', '-align', '-allmp', '-spaces', '-nocase',
          '-nowarn=40', '-nowarn=41', '-nowarn=62']
+VENDOR = ROOT / 'vendor' / 'QL_GamesAPI'
 
 
-def digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+def check(condition, message):
+    if not condition:
+        raise RuntimeError(message)
 
 
-def run(command, log):
-    result = subprocess.run([str(arg) for arg in command], cwd=BUILD,
+def run(command, log, cwd=BUILD, strict=True):
+    result = subprocess.run([str(arg) for arg in command], cwd=cwd,
                             capture_output=True, text=True, errors='replace')
     output = result.stdout + result.stderr
     (BUILD / log).write_text(output, encoding='utf-8')
     if result.returncode:
         raise RuntimeError(f'Command failed ({result.returncode}): {command[0]}\n{output}')
-    # Only the three documented legacy-name/unused-import warnings are suppressed.
-    if re.search(r'^(?:warning|error|fatal error)\s+\d+', output, re.M | re.I):
+    if strict and re.search(r'^(?:warning|error|fatal error)\s+\d+', output, re.M | re.I):
         raise RuntimeError(f'Unexpected assembler diagnostic; see {BUILD / log}\n{output}')
     return output
 
@@ -47,138 +59,164 @@ def symbols(map_text):
     result = {}
     for value, name in re.findall(r'^\s+0x([0-9a-f]+) ([^: ]+):', map_text, re.M):
         value = int(value, 16)
-        if name in result and result[name] != value:
-            # Module-local names may repeat; the build uses unique globals
-            # and shared constants, whose values must agree.
-            result[name] = None
-        else:
-            result[name] = value
+        result[name] = None if name in result and result[name] != value else value
     return result
 
 
-def check(condition, message):
-    if not condition:
-        raise RuntimeError(message)
+def default_tool(name):
+    exe = TOOLS / (name + ('.exe' if WIN else ''))
+    return exe if exe.is_file() else Path(shutil.which(name) or name)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--vasm', type=Path, default=TOOLS / 'vasmm68k_mot.exe')
-    parser.add_argument('--vlink', type=Path, default=TOOLS / 'vlink.exe')
-    args = parser.parse_args()
+    parser.add_argument('--vasm', type=Path, default=default_tool('vasmm68k_mot'))
+    parser.add_argument('--vlink', type=Path, default=default_tool('vlink'))
+    parser.add_argument('--qcc', default=shutil.which('qcc') or 'qcc')
+    parser.add_argument('--qltools', default=shutil.which('qltools') or 'qltools')
+    parser.add_argument('--outputname', default='ELITE')
+    parser.add_argument('--noprotect', choices=('yes', 'no'), default='no')
+    args, extra = parser.parse_known_args()
+    for item in extra:  # outputname=NAME, as in the other trees
+        key, _, value = item.partition('=')
+        check(key in ('outputname', 'noprotect') and value, f'Unknown option: {item}')
+        check(key != 'noprotect' or value in ('yes', 'no'), 'noprotect=yes|no')
+        setattr(args, key, value)
     args.vasm, args.vlink = args.vasm.resolve(), args.vlink.resolve()
-    for tool in (args.vasm, args.vlink):
-        check(tool.is_file(), f'Tool not found: {tool}. Restore the bundled root tools folder '
-              'or rebuild it with src_atari/tools/setup-toolchain.ps1.')
-    for directory in (BUILD, OUTPUT, GAME):
-        directory.mkdir(parents=True, exist_ok=True)
+    BUILD.mkdir(parents=True, exist_ok=True)
+    game = OUTPUT / args.outputname
+    game.mkdir(parents=True, exist_ok=True)
     modules = (ROOT / 'modules.txt').read_text().split()
 
-    def assemble(name, fmt='vobj', output=None, extra=(), extension='.m68'):
+    defines = [f'-Dnoprotect={int(args.noprotect == "yes")}']
+
+    def assemble(name, fmt='vobj', output=None, extension='.m68'):
         output = output or BUILD / (name + '.o')
-        run([args.vasm, *FLAGS, '-F' + fmt, *extra,
-             '-I' + str(BUILD), '-I' + str(ROOT / 'asm'),
+        run([args.vasm, *FLAGS, *defines, '-F' + fmt, '-I' + str(BUILD), '-I' + str(ROOT / 'asm'),
              '-o', output, ROOT / 'asm' / (name + extension)], name + '.log')
 
-    def link_game(log):
-        return run([args.vlink, '-brawbin1', '-T', ROOT / 'elite.ld', '-M',
-                    '-o', GAME / 'ELITE.IMG',
-                    *(BUILD / (name + '.o') for name in modules + ['workspace'])], log)
+    # 2D assets (gfx/Original -> gfx/QL-PNG, gfx/QL-Manual wins) and the colour table.
+    print('Converting 2D assets (gfx/QL-Manual overrides gfx/QL-PNG)...')
+    (BUILD / 'qlpalmap.inc').write_text(qlassets.palmap_inc())
+    assets = qlassets.Assets(ROOT)
+    (BUILD / 'qlfont.inc').write_text(qlassets.font(assets, (ROOT / 'assets' / 'FONT.DAT').read_bytes()))
+    data_files = {}
+    for qname, name in SCREEN_FILES.items():
+        data_files[qname] = assets.screen(name, (ROOT / 'assets' / qlassets.SCREENS[name]).read_bytes())
+    st_bitmaps = (ROOT / 'assets' / 'BITMAPS.IMG').read_bytes()
+    game_palette = list(struct.unpack_from('>16H', (ROOT / 'assets' / 'COCKPIT.PC1').read_bytes(), 2))
+    data_files['bitmaps_img'] = qlassets.bitmaps(assets, st_bitmaps,
+                                                 (ROOT / 'asm' / 'bitlist.m68').read_text(), game_palette)
+    if assets.manual_used:
+        print('  hand-retouched: ' + ', '.join(assets.manual_used))
+    sizes = {'__TEXTSCR_SIZE__': 'textscr_pc1', '__TEXTURE_SIZE__': 'texture_pc1',
+             '__LOGO_SIZE__': 'logo_pc1', '__COCKPIT_SIZE__': 'cockpit_pc1',
+             '__BITMAPS_SIZE__': 'bitmaps_img'}
 
-    print(f'Assembling {len(modules)} game modules for MC68000...')
-    print('Original gameplay and novella protection enabled; Jameson starts Harmless with 100 Cr.')
-    for name in modules + ['workspace', 'loader']:
+    objects = modules + ['qlos', 'qlgfx', 'workspace']
+    print(f'Assembling {len(modules)} game modules and the QL interface...')
+    print('Novella question: ' + ('disabled' if args.noprotect == 'yes' else 'enabled'))
+    for name in objects:
         assemble(name)
-    first_map = link_game('elite-pass1.map')
-    syms = symbols(first_map)
-    first_image = (GAME / 'ELITE.IMG').read_bytes()
-    start, end = syms['checksum_start'] - ORIGIN, syms['checksum_end'] - ORIGIN
-    check(0 <= start < end <= len(first_image), 'Invalid checksum region')
-    checksum = sum(first_image[start:end]) & 0xffff
-    assemble('checksum', extra=[f'-Dvalid={checksum}'])
-    final_map = link_game('elite.map')
-    syms = symbols(final_map)
-    image = (GAME / 'ELITE.IMG').read_bytes()
-    check(len(image) == len(first_image) and image[start:end] == first_image[start:end],
-          'Checksum pass changed the protected region or image size')
-    if syms['use_novella']:
-        position = syms['checksum_expected'] - ORIGIN
-        check(position >= end and image[position:position+2] == b'\x3d\x7c',
-              'Unexpected instruction at checksum_expected')
-        check(int.from_bytes(image[position+2:position+4], 'big') == checksum,
-              'Embedded checksum does not match the linked program')
 
-    check(syms['elite'] == ORIGIN, 'Main entry must stay at $12000')
-    check(syms['textscr'] == ORIGIN + len(image), 'Workspace overlaps the program')
-    check(syms['other_screen'] % 32768 == 0, 'Second screen must be aligned to 32 KB')
+    template = (ROOT / 'elite.ld').read_text()
+    images, maps = [], []
+    for i, base in enumerate(BASES):
+        script = BUILD / f'elite-{i}.ld'
+        text = template.replace('__BASE__', hex(base))
+        for key, qname in sizes.items():
+            text = text.replace(key, str((len(data_files[qname]) + 3) & ~3))
+        script.write_text(text)
+        image = BUILD / f'elite-{i}.img'
+        maps.append(symbols(run([args.vlink, '-brawbin1', '-T', script, '-M', '-o', image,
+                                 *(BUILD / (n + '.o') for n in objects)], f'elite-{i}.map')))
+        images.append(image.read_bytes())
+    a, b = images
+    syms = maps[0]
+    check(len(a) == len(b), 'Link passes differ in size')
+    delta = BASES[1] - BASES[0]
+    relocs, pos = [], 0
+    while pos < len(a):
+        if a[pos] == b[pos]:
+            pos += 1
+            continue
+        start = pos & ~1
+        check(start + 4 <= len(a), f'Unrelocatable difference at {start:#x}')
+        va, vb = struct.unpack_from('>I', a, start)[0], struct.unpack_from('>I', b, start)[0]
+        check(vb - va == delta and BASES[0] <= va, f'Non 32-bit relocation at {start:#x}')
+        check(start % 2 == 0, f'Odd relocation at {start:#x}')
+        relocs.append(start)
+        pos = start + 4
+    base = BASES[0]
+    image = bytearray(a)
+    for off in relocs:  # relocate to base 0
+        struct.pack_into('>I', image, off, struct.unpack_from('>I', image, off)[0] - base)
+    image_size = len(image)
+    total = syms['ql_end'] - base
+    check(syms['ql_end'] - syms['st_screen'] == 2 * (32768 + 256) and syms['other_screen'] > syms['ram_end'],
+          'The screen buffers must be the last 2 x 33024 bytes (host SCREENS_TAIL)')
     check(syms['vars'] + syms['var_size'] == syms['ram_end'], 'Invalid variable area')
-    check(syms['ram_end'] <= 0x78000, 'Game overlaps the default 512 KB ST screen')
-    check(image[syms['initialise']-ORIGIN:syms['initialise']-ORIGIN+6] ==
-          b'\x4d\xf9' + syms['vars'].to_bytes(4, 'big'), 'Incorrect workspace relocation')
     for name, size in syms.items():
         if name.endswith('_used') and name[:-5] + '_vsize' in syms:
             check(size <= syms[name[:-5] + '_vsize'] * 2, f'Variable area overflow: {name}')
-    check(syms['key_fire'] == ord('A') and syms['key_1'] == ord('1'),
-          'Quelo character literal conversion broke keyboard constants')
+    entry = syms['ql_entry'] - base
+    cks_start, cks_end = syms['checksum_start'] - base, syms['checksum_end'] - base
+    patch = 0
+    if syms.get('use_novella') and 'checksum_expected' in syms:
+        patch = syms['checksum_expected'] - base
+        check(image[patch:patch + 2] == b'\x3d\x7c', 'Unexpected instruction at checksum_expected')
+        patch += 2
+    header = b'EQL1' + struct.pack('>7I', image_size, total - image_size, entry, len(relocs),
+                                   cks_start, cks_end, patch)
+    blob = header + b''.join(struct.pack('>I', r) for r in relocs) + image
+    (game / 'elite_bin').write_bytes(blob)
+    print(f'Linked game image: {image_size:,} bytes code/data, {total - image_size:,} bytes '
+          f'workspace, {len(relocs):,} relocations; needs {total / 1024:.0f} KB.')
 
-    print(f'Linked ELITE.IMG: {len(image):,} bytes; checksum ${checksum:04X}.')
-    loader_map = run([args.vlink, '-brawbin1', '-Ttext', hex(LOADER_ORIGIN), '-M',
-                      '-o', GAME / 'LOADER.IMG', BUILD / 'loader.o'], 'loader.map')
-    loader_size = (GAME / 'LOADER.IMG').stat().st_size
-    check(symbols(loader_map)['main'] == LOADER_ORIGIN, 'Incorrect loader entry address')
-    check(0 < loader_size <= ORIGIN - LOADER_ORIGIN, 'Loader overlaps main program')
-    (BUILD / 'boot-config.inc').write_text(
-        f'loader_address equ ${LOADER_ORIGIN:x}\nloader_size equ {loader_size}\n'
-        f'required_ram equ ${syms["ram_end"]:x}\n', encoding='ascii')
-    assemble('boot', 'tos', GAME / 'ELITE.TOS', extra=['-nosym'], extension='.s')
-    tos = (GAME / 'ELITE.TOS').read_bytes()
-    check(tos[:2] == b'\x60\x1a', 'Invalid TOS executable header')
-    text_size, data_size, bss_size, symbol_size = struct.unpack_from('>4I', tos, 2)
-    check(text_size > 0 and len(tos) >= 28 + text_size + data_size + symbol_size,
-          'Truncated TOS executable')
+    # Data files: object data, the unchanged trig tables and the converted 2D assets.
+    assemble('objects', 'bin', game / 'objects_img')
+    for qname, src in ASSET_FILES.items():
+        shutil.copyfile(ROOT / 'assets' / src, game / qname)
+    for qname, data in data_files.items():
+        (game / qname).write_bytes(data)
 
-    assemble('objects', 'bin', GAME / 'OBJECTS.IMG')
-    assemble('elitechr', 'bin', GAME / 'ELITECHR.IMG')
-    for name in ASSET_NAMES:
-        shutil.copyfile(ROOT / 'assets' / name, GAME / name)
-    # Each buffer length follows the absolute layout in elite.ld.
-    capacities = {'TEXTSCR.PC1': syms['hyper_buffer']-syms['textscr'],
-                  'TEXTURE.PC1': syms['obj_data']-syms['texture'],
-                  'OBJECTS.IMG': syms['logo']-syms['obj_data'],
-                  'LOGO.PC1': syms['dust_cos']-syms['logo'],
-                  'DCOS.DAT': syms['dust_sin']-syms['dust_cos'],
-                  'DSIN.DAT': syms['cockpit']-syms['dust_sin'],
-                  'COCKPIT.PC1': syms['vars']-syms['cockpit']}
-    for name, capacity in capacities.items():
-        check((GAME / name).stat().st_size <= capacity, f'{name} exceeds its reserved buffer')
+    # Host (XTC68). qcc mangles paths containing underscores, so the sources are
+    # copied into one build folder and compiled there with plain relative names.
+    host = ROOT / 'host'
+    hsrc = BUILD / 'hostsrc'
+    hsrc.mkdir(exist_ok=True)
+    sources = [host / 'host.c', host / 'hostasm.s', VENDOR / 'qlsound' / 'src' / 'psg_board.c',
+               VENDOR / 'qlsound' / 'src' / 'psg_play.c', VENDOR / 'qlsound' / 'include' / 'psg.h',
+               *(VENDOR / 'qlmouse' / 'src' / n for n in ('qlmouse.c', 'qlmouse_ptr.c', 'qlmouse_hw.s',
+                                                          'qlmouse_int.h')),
+               VENDOR / 'qlmouse' / 'include' / 'qlmouse.h']
+    for src in sources:
+        shutil.copyfile(src, hsrc / src.name)
+    (hsrc / 'elite').unlink(missing_ok=True)       # qcc can exit with 0 after an error
+    run([args.qcc, '-O', '-DPLAT_QL', '-I.', '-o', 'elite',
+         *(s.name for s in sources if s.suffix != '.h')], 'host.log', cwd=hsrc, strict=False)
+    check((hsrc / 'elite').exists(), f'host compilation failed, see {BUILD / "host.log"}')
+    shutil.copyfile(hsrc / 'elite', BUILD / 'elite')
+    shutil.copyfile(BUILD / 'elite', game / 'elite')
+    (game / 'boot').write_bytes(
+        b'10 REMark Elite for the Sinclair QL: change dev$ if the game is on another drive\n'
+        b'20 dev$="flp1_"\n30 EXEC_W dev$&"elite"\n')
 
-    names = (*ASSET_NAMES, 'ELITE.IMG', 'LOADER.IMG', 'ELITE.TOS', 'OBJECTS.IMG', 'ELITECHR.IMG')
-    files = [GAME / name for name in names]
-    disk = OUTPUT / 'ELITE.ST'
-    make_disk(files, disk)
-    verify_disk(disk, files)
-    baseline = json.loads((ROOT / 'original-sha256.json').read_text())
-    for name in ('OBJECTS.IMG', 'ELITECHR.IMG', *ASSET_NAMES):
-        check(digest(GAME / name) == baseline[name], f'Original data differs: {name}')
-    report = {
-        'cpu': 'MC68000', 'game_modules': len(modules), 'checksum': f'{checksum:04X}',
-        'variant': 'original',
-        'entry': f'{ORIGIN:08X}', 'loader_entry': f'{LOADER_ORIGIN:08X}',
-        'other_screen': f'{syms["other_screen"]:08X}', 'vars': f'{syms["vars"]:08X}',
-        'ram_end': f'{syms["ram_end"]:08X}',
-        'byte_identical_to_original': {name: digest(GAME / name) == baseline[name]
-                                       for name in ('OBJECTS.IMG', 'ELITECHR.IMG', *ASSET_NAMES)},
-        'artifacts': {path.name: {'bytes': path.stat().st_size, 'sha256': digest(path)}
-                      for path in [*files, disk]},
-        'checks': ['all modules assembled', 'all symbols linked', 'checksum embedded and verified',
-                   'workspace relocation and RAM limits', 'per-module variable capacities',
-                   'keyboard ASCII constants', 'asset buffer capacities', 'TOS header',
-                   'FAT12 image read back byte-for-byte'],
-        'runtime_tested': False,
-    }
+    # QL floppy image (720 KB), written from the output folder so the names stay short.
+    disk = OUTPUT / f'{args.outputname}.img'
+    if disk.exists():
+        disk.unlink()
+    files = ['elite', 'boot', 'elite_bin', 'objects_img', *ASSET_FILES, *data_files]
+    run([args.qltools, disk, '-fdd', 'ELITE'], 'disk.log', cwd=game, strict=False)
+    run([args.qltools, disk, '-W', *files], 'disk.log', cwd=game, strict=False)
+    listing = run([args.qltools, disk, '-d'], 'disk-dir.log', cwd=game, strict=False)
+    for name in files:
+        check(re.search(rf'^{re.escape(name)}\s', listing, re.M), f'{name} missing from {disk}')
+    report = {'image_bytes': image_size, 'workspace_bytes': total - image_size,
+              'relocations': len(relocs), 'entry': entry, 'runtime_tested': False,
+              'files': {n: (game / n).stat().st_size for n in files}}
     (BUILD / 'verification.json').write_text(json.dumps(report, indent=2) + '\n')
-    print(f'Validated TOS launcher, RAM layout and 720 KB FAT12 disk: {disk}')
-    print(f'Distribution: {GAME}')
+    print(f'Distribution: {game}\nQL floppy image: {disk}')
 
 
 if __name__ == '__main__':

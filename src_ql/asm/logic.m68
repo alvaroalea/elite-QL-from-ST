@@ -21,7 +21,7 @@
 	xref explode_object,find_object,release_cargo,fx,do_circle
 	xref random,auto_pilot,inst_echar,get_dist,reduce_shields
 	xref target_lost,local_x_rotate,rand,move_object,alloc_object
-	xref create_object,copy_object,monst,transform,random_direction
+	xref create_object,copy_object,transform,random_direction
 	xref do_launch1a,do_launch1b,do_launch2a,do_launch2b,do_launch3a
 	xref do_launch3b,do_launch4a,do_launch4b,do_dock1a,do_dock1b,do_dock1c
 	xref do_dock2a,do_dock2b,do_dock3a,do_dock3b,do_dock3c,do_dock3d

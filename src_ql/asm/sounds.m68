@@ -17,6 +17,7 @@
 	include "notes.m68"
 
 	xref random
+	xref ql_psg_write,ql_psg_shadow ; QL
 
 * ---- LOCAL CONSTANTS ----
 
@@ -206,8 +207,7 @@ q_sounds_m68_1:
 
 	q_subr psg_output
 
-	move.b d0,psg_select ; select register
-	move.b d1,psg_write ; write value
+	jmp ql_psg_write ; QL: sound card write with clock rescaling
 
 	q_ret
 
@@ -667,8 +667,7 @@ q_sounds_m68_37:
 	asl d0,d1
 	move d1,d2 ; build enable mask
 	not d2
-	move.b #7,psg_select ; read register #7
-	move.b psg_read,d0
+	move.b ql_psg_shadow+7,d0 ; QL: read register #7 from the shadow
 
 	q_ret
 

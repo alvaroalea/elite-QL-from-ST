@@ -20,13 +20,14 @@
 	include "macros.m68"
 	include "bitlist.m68"
 
+	xref ql_keyscan ; QL
 	xref invert_icon,prepare_text,print_centre,text_colour,find_bitmap,locate
 	xref put_bitmap,print_number,print_string,init_cursor,clear_input,str_copy
 	xref find_table,equipment_list,str_cat,error_box,hide_cursor,line
 	xref draw_sprite,restore_cursor,remove_sprite,set_colour,ratings
 	xref build_number,build_name,print_table,lines,launch,buy_cargo,sell_cargo
 	xref galactic_chart,local_chart,data,market_prices,inventory,disk,options
-	xref find_planet,home_cursor,monst,check_docked,flush_keyboard
+	xref find_planet,home_cursor,check_docked,flush_keyboard
 
 ; ---- LOCAL CONSTANTS ----
 
@@ -376,9 +377,9 @@ q_equip_m68_19:
 	jsr hide_cursor ; display blank box for mounting lasers
 	lea temp_spr(a6),a4
 	move.l scr_base(a6),d0
-	add #16384,d0
-	move.l flip_screen(a6),d1
-	eor.l d1,d0
+	move.l flip_screen(a6),d1 ; QL: other buffer first, then + 16384
+	eor.l d1,d0 ; (the ST screens were 32 KB aligned)
+	add.l #16384,d0
 	move.l d0,buffer_ptr(a4)
 	moveq #bit_lasers,d0
 	jsr find_bitmap
@@ -417,6 +418,7 @@ q_equip_m68_21:
 	lea mount_action_table(pc),a0 ; initialise cursor
 	jsr init_cursor
 q_equip_m68_23:
+	jsr ql_keyscan ; QL: keys and mouse are read here, not in an interrupt
 	tst button_pressed(a6)
 	beq q_equip_m68_23
 q_equip_m68_24:

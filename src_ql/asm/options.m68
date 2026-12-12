@@ -17,6 +17,7 @@
 	xref init_cursor,set_colour,hide_cursor,restore_cursor,launch,buy_cargo
 	xref sell_cargo,equip_ship,galactic_chart,local_chart,data,market_prices
 	xref inventory,status,disk,find_planet,home_cursor,confirm
+	xref ql_exit ; QL
 
 * ---- LOCAL CONSTANTS ----
 
@@ -351,19 +352,18 @@ q_options_m68_17:
 * **								  **
 * **************************************
 
-* Restores the operating system to allow an exit back to the GEM desktop.
+* Leaves the game and returns to QDOS (the ST reset the computer). Used by
+* "Quit program", the Novella protection and the anti-hack check.
 
 * Entry: None
-* Exit:  None
+* Exit:  Never returns
 
 * Regs: ?
-* Subr: ?
+* Subr: QL_EXIT
 
 	q_subr shut_down,global
 
-	move.l 0,sp ; reset the computer!
-	move.l 4,a0
-	jmp (a0)
+	jmp ql_exit ; the host restores QDOS and removes the job
 
 
 * ---- LOCAL DATA ----

@@ -14,9 +14,11 @@
 
 ; Development flags.
 
-com_link: equ -0 ; flag  using com-link
 use_novella: equ -1 ; flag  use novella protection
 calc_checksum: equ -0 ; flag  calculate and display checksum
+	ifnd noprotect
+noprotect: equ 0 ; build option: skip only the novella question
+	endc
 	ifnd valid
 valid equ $5123
 	endc
@@ -47,7 +49,7 @@ cockpit_vsize: equ 16
 dust_vsize: equ 600
 graphics_vsize: equ 300
 flight_vsize: equ 16
-action_vsize: equ 764
+action_vsize: equ 1048 ; QL: Mode 8 scroll strip (ST 764)
 orbit_vsize: equ 16
 radar_vsize: equ 16
 combat_vsize: equ 16
@@ -69,60 +71,6 @@ c_cursor: equ 4 ; move cursor position
 c_repeat: equ 5 ; repeated bytes
 c_backspace: equ 8 ; move cursor back
 c_tab: equ 9 ; move to tab position
-
-; Bios functions.
-
-setexec: equ $05 ; set exception vector
-
-; Extended Bios Functions.
-
-physbase: equ $02 ; get base address of screen
-setscreen: equ $05 ; set screen attributes (resolution)
-setpalette: equ $06 ; set colour palette
-setcolor: equ $07 ; set colour of pen
-mfpint: equ $0d ; set MFP interrupt vector
-random24: equ $11 ; generate random number
-cursconf: equ $15 ; set cursor configuration
-vsync: equ $25 ; wait for VSYNC (flyback)
-
-; BDOS Functions.
-
-p_term: equ $00 ; terminate program
-c_conout: equ $02 ; console output
-c_rawcin: equ $07 ; raw character input
-c_conws: equ $09 ; write string to console
-f_setdta: equ $1a ; set DTA address
-s_mode: equ $20 ; switch mode (super-user)
-f_create: equ $3c ; create a file
-f_open: equ $3d ; open a file
-f_close: equ $3e ; close a file
-f_read: equ $3f ; read bytes from file
-f_write: equ $40 ; write bytes to file
-f_sfirst: equ $4e ; search for first file
-f_snext: equ $4f ; search for next file
-
-; Atari ports.
-
-psg_select: equ $ff8800 ; PSG register select
-psg_read: equ $ff8800 ; PSG read register
-psg_write: equ $ff8802 ; PSG write register
-mfp_io: equ $fffa01 ; MFP 	input/output
-mfp_edge: equ $fffa03 ; active edges
-mfp_direction: equ $fffa05 ; direction of I/O
-mfp_enable_a: equ $fffa07 ; interrupt enable A
-mfp_enable_b: equ $fffa09 ; interrupt enable B
-mfp_pending_a: equ $fffa0b ; interrupt pending A
-mfp_pending_b: equ $fffa0d ; interrupt pending B
-mfp_service_a: equ $fffa0f ; in service A
-mfp_service_b: equ $fffa11 ; in service B
-mfp_mask_a: equ $fffa13 ; mask register A
-mfp_mask_b: equ $fffa15 ; mask register B
-vram_base: equ $ff8201 ; video ram base address
-palette: equ $ff8240 ; palette registers (0..15)
-key_status: equ $fffc00 ; keyboard ACIA status port
-key_rx: equ $fffc02 ; keyboard ACIA data rx port
-midi_status: equ $fffc04 ; midi ACIA status port
-midi_rx: equ $fffc06 ; midi ACIA data rx port
 
 ; 68000 flag bits.
 
@@ -176,7 +124,6 @@ off_bottom: equ 2
 off_top: equ 3
 stack_size: equ 256 ; program stack size (words)
 io_size: equ 256 ; size of io buffer
-neo_size: equ 32128 ; size of NEOCHROME file
 key_size: equ 8 ; size of keyboard buffer
 maxint: equ 32767 ; max integer
 witch_prob: equ 12 ; probability of which space
@@ -242,13 +189,6 @@ icon_disk: rs.b 1
 icon_find: rs.b 1
 icon_home: rs.b 1
 icon_options: rs.b 1
-
-; System variables.
-
-vblqueue: equ $456 ; VBLANK queue list
-screenptr: equ $45e ; new screen pointer
-frclock: equ $466 ; frame flyback clock
-conterm: equ $484 ; console terminal flags
 
 ; Dimensions of cockpit.
 
@@ -667,7 +607,6 @@ firing: rs.w 1 ; flag  lasers firing
 csr_speed: rs.w 1 ; speed of cursor
 csr_on: rs.w 1 ; flag  cursor is on
 csr_clk: rs.w 1 ; interrupt clock for cursor
-text_addr: rs.l 1 ; text print address
 column: rs.w 1 ; current print column
 row: rs.w 1 ; current print row
 text_ink: rs.w 1 ; text ink colour
@@ -778,17 +717,12 @@ ecm_jammed: rs.w 1 ; flag  ECM jammed
 station_destroyed: rs.w 1 ; flag  space station destroyed
 fluctuation: rs.w 1 ; random price fluctutation
 scr_base: rs.l 1 ; base address of current screen
-charset_ptr: rs.l 1 ; ptr  character set
-ink_ptr: rs.l 1 ; ptr  ink data table
-paper_ptr: rs.l 1 ; ptr  paper data table
 stack: rs.l stack_size ; program stack
 stack_top: rs.l 0 ; top of stack
 number_buffer: rs.b 16 ; buffer for PRINT_NUMBER
 l_view_ptr: rs.l 1 ; ptr  view swap routine (32 bit)
 w_view_ptr: rs.l 1 ; ptr  view swap routine (16 bit)
 debug_data: rs.b 16 ; debug data area
-save_ssp: rs.l 1 ; saved value of system stack
-file_source: rs.w 1 ; flag  file load source (disk/com-link)
 flyback: rs.w 1 ; flag  flyback has occured
 obj_ctr: rs.b max_obj_num ; count of each object
 	rs.w 0
@@ -797,7 +731,6 @@ pad: rs.b 128 ; pad buffer
 text_buffer: rs.b 128 ; text blatt buffer
 player_record: rs.b obj_len ; player's object record
 print_ptr: rs.l 1 ; ptr  print character
-sys_key: rs.l 1 ; ptr  system keyboard/midi exception
 range_spr: rs.b sprite_len ; range circle sprite
 cursor_spr: rs.b sprite_len ; cross-hair cursor sprite
 missile_spr: rs.b sprite_len ; missile sprite
@@ -806,7 +739,6 @@ radar1_spr: rs.b sprite_len ; mini-radar sprites (dual screen)
 radar2_spr: rs.b sprite_len
 io_buffer: rs.b io_size ; disk i/o buffer
 display_clock: rs.w 1 ; flag  display clock on vblank
-vblank_ptr: rs.l 1 ; ptr  entry used in VBLANK list
 pulse_dir: rs.w 1 ; direction of pulse (0=none)
 pulse_ctr: rs.w 1 ; pulse counter
 game_frozen: rs.w 1 ; flag  game is frozen

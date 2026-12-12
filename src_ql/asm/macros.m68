@@ -98,59 +98,6 @@ q_next macro
 
 	endm
 
-* TRAP_CALL - Execute trap and unstack.
-
-q_trap_call macro
-
-	move #\1,-(sp)
-	trap \3
-	ifeq \2
-	mexit
-	endc
-	iflt \2-9
-	addq.l #\2,sp
-	endc
-	ifge \2-9
-	lea \2(sp),sp
-	endc
-
-	endm
-
-* BDOS			- Execute BDOS function.
-
-q_bdos macro
-
-	q_trap_call \1,\2,#1
-
-	endm
-
-* BIOS - Execute bios function.
-
-q_bios macro
-
-	q_trap_call \1,\2,#13
-
-	endm
-
-* EXT_BIOS - Execute extended bios function.
-
-q_ext_bios macro
-
-	q_trap_call \1,\2,#14
-
-	endm
-
-* FLASH - Flash border
-
-q_flash macro
-
-q_macros_m68_1\@:
-	q_inc palette
-	bra q_macros_m68_1\@
-q_macros_m68_2\@:
-
-	endm
-
 * LET			- Let a variable equal a constant.
 
 q_let macro

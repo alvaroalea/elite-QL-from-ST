@@ -1,93 +1,76 @@
-# Preserved original Atari ST Elite
+# Elite for the Sinclair QL (port of the original Atari ST version)
 
-This independent source tree reconstructs the original Atari ST version from
-`resources/elite_atarist_source.zip`. It replaces the former raw
-extraction. All 307 extracted files were checked against both the ZIP CRCs and
-the original SHA-256 manifest before conversion. The untouched ZIP remains the
-archival copy, including historic tools, objects, source encodings and line endings.
+Work in progress. This tree started as a copy of `src_orig` (the preserved original Atari ST
+source) and is being ported to the Sinclair QL. Gameplay stays the original's. The plan and
+design decisions are in [`docs/2026-12-12-sinclair-ql-port-plan.md`](../docs/2026-12-12-sinclair-ql-port-plan.md).
 
-## Build and run
+Target: QL with 640 KB of RAM, MC68008 at 7.5 MHz, QSound card, Minerva (optional dual screen with F3/F4).
 
-From the project root on Windows x64 with Python 3.10 or later:
+## Build (Linux)
 
-```powershell
-.\build_orig.bat
+Requirements: Python 3.10+, the bundled `tools/vasmm68k_mot` and `tools/vlink`, XTC68 (`qcc`,
+`as68`, `qld`) and `qltools` on the `PATH` (or `--qcc` / `--qltools`).
+
+```sh
+./build_ql.sh                    # from the project root
+./build_ql.sh noprotect=yes      # skip the novella question (testing)
+./build_ql.sh outputname=NAME    # output_ql/NAME/ and output_ql/NAME.img
 ```
 
-The build uses the bundled root `tools/vasmm68k_mot.exe` (vasm 2.0f) and
-`tools/vlink.exe` (vlink 0.18a). It needs no extra Python packages, ZIP extractor,
-historical assembler, or sibling game sources. It always assembles `asm` directly;
-it neither regenerates those files nor links the old `.LTX` objects.
+Outputs:
 
 | Path | Contents |
 | --- | --- |
-| `asm/` | 39 converted original game modules, shared definitions, macros, loader, font and ship data |
-| `assets/` | Eight byte-identical original assets, including `DCOS.DAT` and `DSIN.DAT` |
-| `modules.txt` / `elite.ld` | Original module order and translated memory layout |
-| `build.py`, `build.bat`, `build.ps1` | Independent build and Windows entry points |
-| `tools/` / `tests/` | Converter, archive verifier, disk builder and regression checks |
-| `original-sha256.json` / `original-archive.json` | Historical file hashes and import provenance |
-| `build/` | Ignored objects, maps, logs and verification results |
-| `../output_orig/ELITE/` | Runnable game distribution |
-| `../output_orig/ELITE.ST` | 720 KB FAT12 floppy image |
+| `output_ql/ELITE/` | QDOS files: `boot`, `elite` (host executable), `elite_bin` (game image), data files |
+| `output_ql/ELITE.img` | 720 KB QL floppy image with the same files |
+| `src_ql/build/` | objects, link maps, logs, the private emulator folder `emu/` |
 
-Start `ELITE.TOS` from the distribution folder, or mount `output_orig/ELITE.ST`
-in an Atari ST emulator and start `ELITE.TOS` from drive A:. Keep the game files
-together. Manual startup also works from a hard-drive folder; commander files
-use the current directory. The original-version disk does not add an AUTO launcher.
+Run: mount `ELITE.img` as `flp1_` and `LRUN flp1_boot`, or `EXEC_W flp1_elite`. The host looks for
+`elite_bin` on the device given as `EXEC_W flp1_elite;"win1_elite_"` (Toolkit II), then on
+`DATA_USE`, `PROG_USE`, `flp1_`, `flp2_`, `win1_`, `mdv1_`, `mdv2_` and `ram1_`.
 
-Optional tool overrides are supported:
+## How it works
 
-```powershell
-.\build_orig.bat -Python C:\Python\python.exe
-.\build_orig.bat -Vasm C:\Tools\vasmm68k_mot.exe -Vlink C:\Tools\vlink.exe
-python src_orig/build.py --vasm C:\Tools\vasmm68k_mot.exe --vlink C:\Tools\vlink.exe
-```
+| Part | Files |
+| --- | --- |
+| Game (68000 assembly, vasm/vlink) | `asm/*.m68` (original modules), `asm/qlos.m68` (QDOS services, keyboard, sound), `asm/qlgfx.m68` (Mode 8 drawing), `elite.ld`, `modules.txt` |
+| Host (C, XTC68) | `host/host.c`, `host/hostasm.s` |
+| QL_GamesAPI (vendored) | `vendor/QL_GamesAPI/qlsound` (sound card detection and writers), `qltext` |
+| Tests and tools | `tests/qlemu.py` (private sQLux runner), `tests/qlsym.py`, `tests/qlprof.py`, `tests/qlbuf.py`, `tests/qlfps.py`, `tools/qlassets.py` (2D assets) |
 
-There are no gameplay options such as `commander=max`, `noprotect=yes`, `laser=`,
-`aifiresound=` or `scannerlogo=` in this preserved build. The default commander
-has 100 Cr and is Harmless; the novella question and integrity check remain enabled.
-The original projectile weapons, AI, starfield, speed changes, control damping,
-sound, raster routines and ship models are retained. In particular, the original
-self-modifying sprite code remains: the target is MC68000, not CPUs with caches.
+- `build.py` links the game twice at different bases and stores the 32-bit relocation table in
+  `elite_bin`. The host allocates one block, loads, relocates and patches the original checksum.
+- No TOS calls remain: the game calls register-based QDOS services in `qlos.m68` (`ql_open`,
+  `ql_read`, `ql_write`, `ql_close`, `ql_dir_first`/`ql_dir_next`, `ql_exit`, `ql_set_palette`,
+  `ql_random`). Files use QDOS names on the game's device and QDOS error codes; "Quit program"
+  returns to QDOS.
+- The ST VBL routine runs from a QDOS 50 Hz polled task. The keyboard matrix (KEYROW) is turned
+  into ST scan codes for the original `key_change`. QL F1-F5 are ST F1-F5; SHIFT+F1-F5 are
+  F6-F10; CTRL+LEFT is Backspace.
+- The PSG driver writes through `ql_psg_write`, which keeps a register shadow and rescales
+  periods from the ST's 2 MHz clock to the card's clock (QSound: 750 kHz).
 
-## Conversion scope
+## 2D graphics (`gfx/`)
 
-The 48 converted source/data files come directly from the archive. Quelo
-structured conditions, macros, structure offsets, character literals and exports
-are translated into vasm syntax while preserving the source algorithms. No
-enhanced gameplay code is copied from `src_atari` or `src_amiga`.
+| Folder | Contents |
+| --- | --- |
+| `gfx/Original/` | PNGs decoded from the ST files (ST resolution and palette) |
+| `gfx/QL-PNG/` | automatic QL versions (x 0.8, y 1.28, 8 QL colours); regenerated by every build |
+| `gfx/QL-Manual/` | your retouches, same size as the QL-PNG file, QL colours only; they win at build time |
+| `gfx/GIMP/` | `.xcf` with layers QL-Manual / QL-Auto / one `dither <method>` per method of `tools/qldither.py` (NONE, ORD=4, ORD=8, ATK=8, ATK=50, ATK, FLOYD=50, FLOYD) / Original, created once and never overwritten |
 
-Two build adapters are added: `workspace.m68` anchors vlink's BSS relocations,
-and `boot.s` creates a valid TOS launcher. The launcher uses `$11E00` from the
-original `LOADER.LNK`, resolving its inconsistency with the old `ELITE.S` file.
-`elite.ld` preserves the old workspace, including the two dust lookup buffers.
-The checksum is recalculated after linking; no protection logic is bypassed.
+`screens/` holds the PC1 screens, `font/` the 96-glyph font sheet (6 × 10 cells) and `bitmaps/`
+one sheet per bitmap group of `asm/bitlist.m68` (cells separated by 1-pixel black lines;
+transparency = alpha). To retouch: export the QL-Manual layer (or copy the QL-PNG file) to
+`gfx/QL-Manual/<same path>` and rebuild.
 
-This is a source reconstruction, not a promise of byte-identical executable code:
-the assembler, branch encoding and launcher differ from the historic toolchain.
-The rebuilt `OBJECTS.IMG` and `ELITECHR.IMG`, and all eight copied assets, must
-match the historical SHA-256 hashes or the build fails.
+## Status (2026-12-12)
 
-## Verification
-
-```powershell
-python -m unittest discover -s src_orig/tests -v
-python src_orig/tools/verify_original.py
-```
-
-The build verifies module linking, the embedded checksum, A6 workspace relocation,
-RAM and module-variable limits, keyboard ASCII constants, asset sizes, the TOS
-header and every file in the FAT12 disk. Tests cover conversion details, launcher layout, disk formats and original
-source fidelity. The former CPU-execution test has been removed.
-They do not establish full gameplay or real-hardware compatibility.
-
-The initial preserved build is 84,514 bytes with checksum `$B02D`, entry `$12000`,
-and all original game data intact. Current results are in `build/verification.json`.
-
-To deliberately repeat the import, extract the ZIP with an extractor that supports
-its legacy Shrink/Implode compression into an ignored build subdirectory, then use
-`tools/convert_quelo.py --source-dir <extracted-directory> --overwrite`. This
-explicit operation replaces converted files; ordinary builds never do so.
+Drawing is native Mode 8 (`asm/qlgfx.m68`). In sQLux (Minerva 1.98, 640 KB, QSound) the game
+loads, runs the attract sequence, shows the status screen, flies, scrolls the credits, saves and
+lists commanders and quits back to SuperBASIC. Palette effects (pulse colour, engine glow,
+inhabitant colours, logo strobe) are not reproduced yet. Not yet tested: sound output, a real
+QL. Working notes and the pending list: [`port.md`](port.md).
 
 Original author credits and legal information are in the [main README](../README.md#legal-information-and-credits).
+QL_GamesAPI is GPL v3 (`vendor/QL_GamesAPI/LICENSE`).

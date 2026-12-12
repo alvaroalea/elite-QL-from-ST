@@ -23,8 +23,10 @@
 	include "macros.m68"
 	include "bitlist.m68"
 
+	xref qg_mark_addr ; QL
 	xref sqrt,magnitude_table,draw_sprite,check_cockpit,remove_sprite
-	xref colour_masks,dot_to_addr,save1_buffer,save2_buffer,max1,max2
+	xref save1_buffer,save2_buffer,max1,max2
+	xref qg_xmap,qg_ymap,qg_ink_word ; QL
 	xref find_bitmap
 
 * ---- LOCAL CONSTANTS ----
@@ -212,13 +214,10 @@ q_radar_m68_11:
 * maintained which contains a list of record in the format:
 
 *	dc.l previous			- pointer to previous record
-*	dc.l addr				- screen address
-*	dc.w offset 			- offset between lines (144 or -176)
-*	dc.w depth				- depth (-1)
-*	dc.w data_words 		- saved data words
-
-* Note - the width is the no. of words saved, NOT the no. words wide on the
-* screen.
+*	dc.l addr				- screen address (QL buffer, top row)
+*	dc.w offset 			- offset between lines (128)
+*	dc.w depth				- QL rows (-1)
+*	dc.l data				- two saved words (8 Mode 8 pixels) per row
 
 * Entry: None
 * Exit:  None
@@ -249,15 +248,21 @@ q_radar_m68_15:
 	move.l a0,d1 ; end of buffer ?
 	beq.s q_radar_m68_16
 	q_push.l (a0)+ ; save pointer to next record
-	move.l (a0)+,a1 ; fetch screen address
-	move.w (a0)+,a2 ; fetch offset between lines
-	move.w (a0)+,d7 ; fetch the depth
-	q_loop 1 ; restore saved background
-	q_loop 2,d5,4
-	move.l (a0)+,(a1)+
-	q_next 2,d5
-	add a2,a1
-	q_next 1
+	move.l (a0)+,a1 ; fetch screen address (QL)
+	move.w (a0)+,a2 ; fetch offset between lines (128)
+	move.w (a0)+,d7 ; fetch the number of QL rows (-1)
+	movem.l d0/a0,-(sp) ; QL: changed rows
+	move.l a1,a0
+	moveq #0,d0
+	move.w d7,d0
+	addq.w #1,d0
+	lsl.l #7,d0
+	jsr qg_mark_addr
+	movem.l (sp)+,d0/a0
+q_radar_m68_ql1:
+	move.l (a0)+,(a1) ; restore two words (8 QL pixels)
+	add.w a2,a1
+	dbra d7,q_radar_m68_ql1
 	q_pop.l a0 ; next record
 	bra q_radar_m68_15
 q_radar_m68_16:
@@ -317,35 +322,118 @@ q_radar_m68_17:
 	scale d1,y_scale
 	scale d2,z_scale
 	exg d1,d2 ; swap y and z coords
-	move #-160,d5 ; assume drawing up the screen
-	moveq #-1,d6
-	tst d2 ; calculate height stick and adjust
-; Quelo: 	if <mi> then.s						to drawing down in required
+
+* QL: the trace is drawn in Mode 8 pixels. ST lines y0, y0+dir, ... are
+* drawn while on the radar (n = abs(z)+2 lines, the last two are the
+* 4-pixel head, the others the 2-pixel body). The QL rows they cover are
+* saved two words wide (8 pixels) in the 'save' buffer and then drawn.
+
+	moveq #-1,d6 ; assume drawing up the screen
+	tst d2 ; height of stick
+; Quelo: 	if <mi> then.s
 	bpl.s q_radar_m68_19
 	neg d2
-	neg d5
 	neg d6
 q_radar_m68_19:
-	addq #2,d2
-	sub #16,d5 ; adjust for auto-increment
-	add #radar_x,d0 ; calculate screen address
-	neg d1
+	addq #2,d2 ; D2 = n (lines)
+	add #radar_x,d0 ; D0 = ST x
+	neg d1 ; D1 = ST y of the base
 	add #radar_y,d1
+	cmp #radar_ymin,d1 ; base on the radar ?
+	q_ret lt
+	cmp #radar_ymax,d1
+	q_ret gt
+	tst d6 ; D3 = lines that fit on the radar
+	bpl.s q_radar_m68_ql2
 	move d1,d3
-	jsr dot_to_addr
-	and #15,d0 ; point to head and body masks
-	asl #2,d0
-	lea head_masks(pc),a1
-	lea body_masks(pc),a2
-	lea (a1,d0),a1
-	move.l (a2,d0),d0 ; start with body (assume)
-	move.l d0,d1
-	not.l d1
-	move.l radar_ptr(a6),a4 ; get pointer to next free byte
-	move d2,d4 ; maximum space that could be used =
-	asl #4,d4 ; depth*16+12 (bytes)
+	sub #radar_ymin,d3
+	bra.s q_radar_m68_ql3
+q_radar_m68_ql2:
+	move #radar_ymax,d3
+	sub d1,d3
+q_radar_m68_ql3:
+	addq #1,d3
+	cmp d2,d3 ; D3 = m = min(n, room)
+	bls.s q_radar_m68_ql4
+	move d2,d3
+q_radar_m68_ql4:
+	move d2,d4 ; D4 = b = body lines = min(n-2, m)
+	subq #2,d4
+	cmp d3,d4
+	bls.s q_radar_m68_ql5
+	move d3,d4
+q_radar_m68_ql5:
+	lea qg_ymap,a0
+	tst d6 ; ST rows: D1 = top, D5 = bottom,
+	bpl.s q_radar_m68_ql6 ; D2 = head top, D7 = head bottom
+	move d1,d5 ; up: head at the top
+	move d1,d7
+	sub d4,d7
+	sub d3,d1
+	addq #1,d1
+	move d1,d2
+	bra.s q_radar_m68_ql7
+q_radar_m68_ql6:
+	move d1,d5 ; down: head at the bottom
+	add d3,d5
+	subq #1,d5
+	move d1,d2
+	add d4,d2
+	move d5,d7
+q_radar_m68_ql7:
+	add d1,d1 ; QL rows: D1 = first, D5 = last,
+	move (a0,d1),d1 ; D2..D7 = head rows
+	addq #1,d5
+	add d5,d5
+	move (a0,d5),d5
+	subq #1,d5
+	cmp d3,d4 ; any head ?
+	bne.s q_radar_m68_ql8
+	move #$7fff,d2
+	bra.s q_radar_m68_ql9
+q_radar_m68_ql8:
+	add d2,d2
+	move (a0,d2),d2
+	addq #1,d7
+	add d7,d7
+	move (a0,d7),d7
+	subq #1,d7
+q_radar_m68_ql9:
+	lea qg_xmap,a0 ; QL columns
+	add d0,d0
+	move (a0,d0),d3 ; D3 = first QL x
+	move 4(a0,d0),d4 ; body: 2 ST pixels
+	sub d3,d4
+	subq #1,d4
+	move 8(a0,d0),d6 ; head: 4 ST pixels
+	sub d3,d6
+	subq #1,d6
+	move d3,d0
+	and #3,d0 ; D0 = pixel phase in the word
+	add d0,d4 ; D4/D6 = last pixel (0..7)
+	add d0,d6
+	movem.l d1-d2,-(sp)
+	move d4,d1 ; body mask
+	bsr pixel_mask
+	move.l d2,a2
+	move d6,d1 ; head mask
+	bsr pixel_mask
+	move.l d2,a3
+	movem.l (sp)+,d1-d2
+	lsr #2,d3 ; screen address of the first row
+	add d3,d3
+	move d1,d0
+	lsl #7,d0
+	add d0,d3
+	move.l scr_base(a6),a0
+	add d3,a0
+	move.l radar_ptr(a6),a4 ; enough room in the buffer ?
+	move d5,d4 ; rows*4+12 bytes
+	sub d1,d4
+	addq #1,d4
+	asl #2,d4
 	add #12,d4
-	ext.l d4 ; enough room in the buffer ?
+	ext.l d4
 	add.l a4,d4
 	cmp.l max_ptr(a6),d4
 	q_ret hi ; no, don't draw
@@ -353,91 +441,73 @@ q_radar_m68_19:
 	move.l a4,last_ptr(a6) ; this record becomes the last record
 	addq.l #4,a4
 	move.l a0,(a4)+ ; store screen address
-	move.w d5,(a4)+ ; store offset between lines
-	q_push.l a4 ; save pointer to depth entry
-	addq.l #2,a4 ; skip depth entry (filled in later)
-	move ship_type(a5),d4 ; determine colour of radar blip
-	lea blip_colours(pc),a3
-	move.b (a3,d4),d4
-	lea colour_masks,a3
-	asl #3,d4
-	lea (a3,d4),a3
-	move #-1,line_count(a6) ; initialise line count
-q_radar_m68_21:
-	cmp #radar_ymin,d3
-	blo q_radar_m68_22
-	cmp #radar_ymax,d3
-	bhi q_radar_m68_22
-; Quelo: 		if d2 <le> #2 then.s			drawing head
-	cmp #2,d2
-	bgt.s q_radar_m68_23
-	move.l (a1),d0
-	move.l d0,d1
-	not.l d1
-q_radar_m68_23:
-	swap d0 ; left half
-	swap d1
-	move (a0),(a4)+ ; plane #0
-	and d1,(a0)
-	move 0(a3),d4
-	and d0,d4
-	or d4,(a0)+
-	move (a0),(a4)+ ; plane #1
-	and d1,(a0)
-	move 2(a3),d4
-	and d0,d4
-	or d4,(a0)+
-	move (a0),(a4)+ ; plane #2
-	and d1,(a0)
-	move 4(a3),d4
-	and d0,d4
-	or d4,(a0)+
-	move (a0),(a4)+ ; plane #3
-	and d1,(a0)
-	move 6(a3),d4
-	and d0,d4
-	or d4,(a0)+
-	swap d0 ; right half
-	swap d1
-	tst d0 ; any thing to draw ?
-; Quelo: 		if <ne> then.s					yes
-	beq.s q_radar_m68_25
-	move (a0),(a4)+ ; plane #0
-	and d1,(a0)
-	move 0(a3),d4
-	and d0,d4
-	or d4,(a0)+
-	move (a0),(a4)+ ; plane #1
-	and d1,(a0)
-	move 2(a3),d4
-	and d0,d4
-	or d4,(a0)+
-	move (a0),(a4)+ ; plane #2
-	and d1,(a0)
-	move 4(a3),d4
-	and d0,d4
-	or d4,(a0)+
-	move (a0),(a4)+ ; plane #3
-	and d1,(a0)
-	move 6(a3),d4
-	and d0,d4
-	or d4,(a0)+
-	bra q_radar_m68_26
-q_radar_m68_25:
-	move.l (a0)+,(a4)+ ; no data, just copy background
-	move.l (a0)+,(a4)+
-q_radar_m68_26:
-	add d5,a0 ; next pixel line
-	add d6,d3
-	q_inc line_count(a6)
-	q_dec d2
-	bne q_radar_m68_21
-q_radar_m68_22:
+	movem.l d0/a0,-(sp) ; QL: changed rows
+	moveq #0,d0
+	move d5,d0
+	sub d1,d0
+	addq #1,d0
+	lsl.l #7,d0
+	jsr qg_mark_addr
+	movem.l (sp)+,d0/a0
+	move.w #128,(a4)+ ; offset between rows
+	move d5,d0 ; rows - 1
+	sub d1,d0
+	move.w d0,(a4)+
+	move ship_type(a5),d0 ; determine colour of radar blip
+	lea blip_colours(pc),a1
+	move.b (a1,d0),d0
+	move.l a0,a1 ; (QG_INK_WORD corrupts A0)
+	jsr qg_ink_word
+	move.l a1,a0
+	move d0,d3 ; D3.L = ink in both words
+	swap d3
+	move d0,d3
+q_radar_m68_ql10:
+	move.l a2,d0 ; body or head row ?
+	cmp d2,d1
+	blt.s q_radar_m68_ql11
+	cmp d7,d1
+	bgt.s q_radar_m68_ql11
+	move.l a3,d0
+q_radar_m68_ql11:
+	move.l (a0),d4 ; save and draw
+	move.l d4,(a4)+
+	eor.l d3,d4
+	and.l d0,d4
+	eor.l d4,(a0)
+	lea 128(a0),a0
+	addq #1,d1
+	cmp d5,d1
+	ble.s q_radar_m68_ql10
 	move.l a4,radar_ptr(a6) ; store pointer for next record
-	q_pop.l a4 ; set depth entry
-	move line_count(a6),(a4)
 
 	q_ret
+
+
+* Mode 8 pixel mask for pixels 0..D1 from the phase D0 of a two-word pair.
+* Entry: D0 = first pixel (0..3), D1 = last pixel (D0..7)
+* Exit:  D2.L = mask. Regs: D1 corrupt.
+
+pixel_mask:
+	moveq #0,d2
+	move.l d3,-(sp)
+	move.l d5,-(sp)
+q_radar_m68_ql12:
+	move d1,d3 ; shift = 2*pixel (+8 in the second word)
+	add d3,d3
+	cmp #4,d1
+	blo.s q_radar_m68_ql13
+	addq #8,d3
+q_radar_m68_ql13:
+	move.l #$c0c00000,d5
+	lsr.l d3,d5
+	or.l d5,d2
+	subq #1,d1
+	cmp d0,d1
+	bge.s q_radar_m68_ql12
+	move.l (sp)+,d5
+	move.l (sp)+,d3
+	rts
 
 
 * ---- LOCAL DATA ----
@@ -447,48 +517,6 @@ q_radar_m68_22:
 max_x_table:
 
 	dc.w 9,9,9,8,8,7,7,6,4,0
-
-* Head bit masks.
-
-head_masks:
-
-	dc.l %11110000000000000000000000000000 ; ;0
-	dc.l %01111000000000000000000000000000 ; ;1
-	dc.l %00111100000000000000000000000000 ; ;2
-	dc.l %00011110000000000000000000000000 ; ;3
-	dc.l %00001111000000000000000000000000 ; ;4
-	dc.l %00000111100000000000000000000000 ; ;5
-	dc.l %00000011110000000000000000000000 ; ;6
-	dc.l %00000001111000000000000000000000 ; ;7
-	dc.l %00000000111100000000000000000000 ; ;8
-	dc.l %00000000011110000000000000000000 ; ;9
-	dc.l %00000000001111000000000000000000 ; ;A
-	dc.l %00000000000111100000000000000000 ; ;B
-	dc.l %00000000000011110000000000000000 ; ;C
-	dc.l %00000000000001111000000000000000 ; ;D
-	dc.l %00000000000000111100000000000000 ; ;E
-	dc.l %00000000000000011110000000000000 ; ;F
-
-* Body bit masks.
-
-body_masks:
-
-	dc.l %11000000000000000000000000000000 ; ;0
-	dc.l %01100000000000000000000000000000 ; ;1
-	dc.l %00110000000000000000000000000000 ; ;2
-	dc.l %00011000000000000000000000000000 ; ;3
-	dc.l %00001100000000000000000000000000 ; ;4
-	dc.l %00000110000000000000000000000000 ; ;5
-	dc.l %00000011000000000000000000000000 ; ;6
-	dc.l %00000001100000000000000000000000 ; ;7
-	dc.l %00000000110000000000000000000000 ; ;8
-	dc.l %00000000011000000000000000000000 ; ;9
-	dc.l %00000000001100000000000000000000 ; ;A
-	dc.l %00000000000110000000000000000000 ; ;B
-	dc.l %00000000000011000000000000000000 ; ;C
-	dc.l %00000000000001100000000000000000 ; ;D
-	dc.l %00000000000000110000000000000000 ; ;E
-	dc.l %00000000000000011000000000000000 ; ;F
 
 * Colours of the blips for the different ship types.
 

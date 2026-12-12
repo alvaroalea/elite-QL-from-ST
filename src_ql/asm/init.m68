@@ -16,17 +16,15 @@
 	include "macros.m68"
 	include "bitlist.m68"
 
-	xref vars,other_screen,amstrad_8x8,vblank,critical_error,texture
-	xref key_midi_irq,display_char,default_game,find_bitmap,novella
-	xref init_dust,traps,rand,monst,checksum,logo
+	xref vars,vblank,texture
+	xref ql_vbl_on,ql_buf1,ql_buf2,ql_open,ql_read,ql_close,ql_random ; QL
+	xref display_char,default_game,find_bitmap,novella
+	xref init_dust,rand,checksum,logo
 	xref dust_cos,dust_sin,cockpit,textscr,obj_data,bitmaps
-	xref hyper_buffer,quiet,blank_screen
+	xref hyper_buffer,quiet
 
 * ---- LOCAL CONSTANTS ----
 
-hblank_vect: equ 26*4 ; hblank exception vector
-mfp_vect: equ 30*4 ; MFP 68901 exception vector
-key_vect: equ (64+6)*4 ; keyboard/midi exception vector
 normal_click: equ 10 ; normal double click rate (1/5th sec)
 
 * ---- OBJECT DATA RECORD ----
@@ -48,12 +46,8 @@ d_hidden: rs.w 1 ; flag: hidden lines used
 
 	q_vars init
 
-file_size: rs.l 1 ; file size in bytes
-first: rs.w 1 ; flag: first item
-radar1_buffer: rs.b 2*5*8
-radar2_buffer: rs.b 2*5*8
-bytes_left: rs.w 1 ; bytes left in i/o buffer
-io_ptr: rs.l 1 ; ptr: next byte from input buffer
+radar1_buffer: rs.b 256 ; QL: saved words (Mode 8 rows are 1.28 times more)
+radar2_buffer: rs.b 256
 
 	q_end_vars init
 
@@ -67,17 +61,12 @@ load_file macro
 
 	endm
 
-* SIZE name
+* SIZE name - exports the size of a variable area (QL: build.py checks
+* \1_used against \1_vsize; the ST checked them at run time).
 
 size macro
 
-	ifnc '\1','init'
-	xref \1_used
-	endc
 	xdef \1_vars,\1_vsize
-	dc.w \1_vsize*2,\1_used
-	dc.b '\1',0
-	q_even
 
 	endm
 
@@ -114,15 +103,7 @@ size macro
 	q_push.l a0
 	lea var_size(a6),a0 ; set top of memory pointer
 	move.l a0,top_memory(a6)
-	lea traps,a0 ; patch bus and address error traps
-	move.l #$008,a1
-	q_loop 1,2
-	move.l a0,(a1)+
-	addq.l #4,a0
-	q_next 1
-	bclr #0,conterm ; disable keyclick
-	clr.l -(sp) ; disable cursor
-	q_ext_bios cursconf,6
+	; QL: no exception vectors, keyclick or text cursor to set up
 	load_file cockpit,cockpit_file ; load data files
 	load_file textscr,textscr_file
 	load_file texture,texture_file
@@ -132,29 +113,16 @@ size macro
 	load_file dust_sin,dust_sin_file
 	load_file logo,logo_file
 	bsr relocate ; relocate object data
-	bsr check_vars ; check variable areas
 	st stop_cycle(a6) ; don't cycle colours yet
-	move.l vblqueue,a0 ; find slot in VBLANK list
-q_init_m68_1:
-	tst.l (a0)+
-	bne q_init_m68_1
-q_init_m68_2:
-	lea -4(a0),a0
-	move.l a0,vblank_ptr(a6) ; save pointer to VBLANK list
-	move.l #vblank,(a0) ; insert our VBLANK routine
-	move.l key_vect,sys_key(a6) ; install keyboard exception
-	move.l #key_midi_irq,key_vect
-	q_push.l #critical_error ; patch our critical error handler
-	q_push #$101
-	q_bios setexec,8
-	q_ext_bios physbase,2 ; set pointers to current screen
+	st ql_vbl_on ; QL: VBLANK runs from the host's 50 Hz poll;
+	; the keyboard is read by QL_KEYSCAN (no ACIA interrupt)
+	move.l ql_buf1,d0 ; set pointers to current screen (QL)
 	move.l d0,screen1_ptr(a6)
 	move.l d0,scr_base(a6)
-	move.l #other_screen,d1 ; set pointers to other screen
+	move.l ql_buf2,d1 ; set pointers to other screen (QL)
 	move.l d1,screen2_ptr(a6)
 	eor.l d1,d0 ; calculate eor for flip screen
 	move.l d0,flip_screen(a6)
-	q_let.l amstrad_8x8-256,charset_ptr ; use amstrad 8x8 character set
 	q_let.l display_char,print_ptr ; direct print_char to display_char
 	jsr default_game ; setup default game
 	moveq #1,d0 ; initialise variables
@@ -204,11 +172,9 @@ q_init_m68_2:
 	lea radar2_spr(a6),a4
 	lea radar2_buffer(a6),a0
 	move.l a0,buffer_ptr(a4)
-	q_ext_bios random24,2 ; initialise random number seed
+	jsr ql_random ; initialise random number seed
 	move.l d0,random_seed(a6)
 	jsr init_dust ; initialise dust clouds
-*	 move.l #trace_it,$24
-*	 or #$8000,sr
 
 	q_ret
 
@@ -219,68 +185,33 @@ q_init_m68_2:
 * **								   **
 * ***************************************
 
-* Reads a file into memory from either the COM-LINK or the disk.
+* Reads a whole file from the game's QDOS device into memory.
 
-* Entry: A0 = ptr: path \1 of file (only required if from disk)
+* Entry: A0 = ptr: QDOS file name (no device)
 *		 A5 = ptr: address to load file
 * Exit:  IF D0.L negative THEN
-*			Error during load D0.L = -error
+*			Error during load D0.L = QDOS error
 *		 ELSE
 *			D0.L = no. bytes read from file
 *		 ENDIF
 
-* Regs:  ?
-* Subr:  ?
+* Regs:  D0/D1/D2/D7 corrupt.
+* Subr:  QL_OPEN, QL_READ, QL_CLOSE
 
 	q_subr read_file
 
-	ifeq com_link ; from disk
-	clr -(sp) ; attempt to open file
-	q_push.l a0
-	q_bdos f_open,8
+	moveq #0,d1 ; attempt to open file
+	jsr ql_open
 	tst.l d0 ; error ?
-; Quelo: 		if <pl> then.s					no
 	bmi.s q_init_m68_3
-	move d0,d7 ; D7 = file handle
-	q_push.l a5 ; attempt to read all of file
-	q_push.l #$7fffffff
-	q_push d7
-	q_bdos f_read,12
-	q_push.l d0 ; save error/no. bytes read
-	q_push d7 ; close file
-	q_bdos f_close,4
-	q_pop.l d0 ; fetch error/no. bytes read
+	move.l d0,d1 ; D1 = channel
+	move.l a5,a0 ; attempt to read all of file
+	move.l #$7fffffff,d2
+	jsr ql_read
+	move.l d0,d7 ; save error/no. bytes read
+	jsr ql_close ; close file
+	move.l d7,d0 ; fetch error/no. bytes read
 q_init_m68_3:
-	endc
-	ifne com_link ; from com-link
-q_init_m68_5:
-	bsr rx_byte
-	tst.b d0
-	bne q_init_m68_5
-q_init_m68_6:
-	lea file_size(a6),a0 ; receive file size
-	q_loop 1,4
-	bsr rx_byte
-	move.b d0,(a0)+
-	q_next 1
-	clr d6 ; clear checksum
-	move.l file_size(a6),d7 ; receive file
-	move.l a5,a1
-q_init_m68_7:
-	bsr rx_byte
-	move.b d0,(a1)+
-	add.b d0,d6
-	subq.l #1,d7
-	bne q_init_m68_7
-q_init_m68_8:
-	bsr rx_byte ; receive checksum
-; Quelo: 		if.b d0 <ne> d6 then.s			if bad checksum
-	cmp.b d6,d0
-	beq.s q_init_m68_9
-	q_flash
-q_init_m68_9:
-	move.l file_size(a6),d0 ; fetch file size
-	endc
 
 	q_ret
 
@@ -291,7 +222,10 @@ q_init_m68_9:
 * **									  **
 * ******************************************
 
-* Reads bitmaps in from disk and builds the masks as it goes along.
+* QL: build.py stores the bitmaps already converted to Mode 8 (see
+* tools/qlassets.py), with the pointer table holding offsets from BITMAPS.
+* Loads the file in one go and relocates the table (the original built the
+* masks byte by byte, ~40 s on a 7.5 MHz QL).
 
 * Entry: None
 * Exit:  None
@@ -301,265 +235,16 @@ q_init_m68_9:
 
 	q_subr read_bitmaps
 
-	ifne com_link ; from com-link
-q_init_m68_11:
-	bsr rx_byte
-	tst d0
-	bne q_init_m68_11
-q_init_m68_12:
-	lea file_size(a6),a0 ; receive file size
-	q_loop 1,4
-	bsr rx_byte
-	move.b d0,(a0)+
+	lea bitmaps,a5
+	lea bitmaps_file(pc),a0
+	bsr read_file
+	lea bitmaps,a0
+	move.l a0,d1
+	q_loop 1,bit_last
+	add.l d1,(a0)+
 	q_next 1
-	move.l file_size(a6),d5 ; D5 = no. bytes in file
-	clr d6 ; clear checksum
-	lea bitmaps,a0 ; read table of pointers
-	q_loop 1,bit_last*4
-	bsr rx_byte
-	move.b d0,(a0)+
-	add.b d0,d6
-	q_dec.l d5
-	q_next 1
-	q_loop 1,bit_last ; loop for each bitmap
-	q_push d7
-	move.l file_size(a6),d0 ; calculate offset into file
-	sub.l d5,d0
-	lea bitmaps,a1 ; search for reference to offset in
-q_init_m68_13:
-	cmp.l (a1)+,d0
-	bne q_init_m68_13
-q_init_m68_14:
-	move.l a0,-4(a1) ; store down the real address
-	bsr rx_word ; read and store width
-	move d0,d3
-	move d3,(a0)+
-	bsr rx_word ; read and store depth
-	move d0,d4
-	move d4,(a0)+
-	q_dec d3 ; adjust width and depth for DBRA
-	q_dec d4
-	q_loop 2 ; loop for each pixel line
-	q_push d3 ; save width
-	q_loop 3 ; loop for each word across
-	clr d2 ; clear mask
-	addq.l #2,a0 ; skip word for mask
-	q_loop 4,4 ; loop for each plane (x4)
-	bsr rx_word ; read a word
-	move d0,(a0)+
-	or d0,d2 ; OR with mask
-	q_next 4 ; next plane
-	not d2 ; store mask
-	move d2,-10(a0)
-	q_next 3,d3 ; next word across
-	q_pop d3 ; next pixel line
-	q_next 2,d4
-	q_pop d7 ; next bitmap
-	q_next 1
-	tst.l d5 ; skip any remaining bytes
-; Quelo: 		if <ne> then.s
-	beq.s q_init_m68_15
-q_init_m68_17:
-	bsr rx_byte
-	add.b d0,d6
-	q_dec.l d5
-	bne q_init_m68_17
-q_init_m68_18:
-q_init_m68_15:
-	bsr rx_byte ; check checksum
-	cmp.b d0,d6
-; Quelo: 		if <ne> then.s
-	beq.s q_init_m68_19
-	q_flash
-q_init_m68_19:
-	endc
-	ifeq com_link ; from com-link
-	clr -(sp) ; open file
-	pea bitmaps_file(pc)
-	q_bdos f_open,8
-	move d0,d6 ; D6 = file handle
-	clr bytes_left(a6) ; buffer is empty
-	moveq #0,d5 ; byte offset = 0
-	lea bitmaps,a0 ; read table of pointers
-	q_loop 1,bit_last*4
-	bsr read_byte
-	move.b d0,(a0)+
-	q_inc.l d5
-	q_next 1
-	q_loop 1,bit_last ; loop for each bitmap
-	q_push d7
-	lea bitmaps,a1 ; search for reference to offset in
-q_init_m68_21:
-	cmp.l (a1)+,d5
-	bne q_init_m68_21
-q_init_m68_22:
-	move.l a0,-4(a1) ; store down the real address
-	bsr read_word ; read and store width
-	move d0,d3
-	move d3,(a0)+
-	bsr read_word ; read and store depth
-	move d0,d4
-	move d4,(a0)+
-	q_dec d3 ; adjust width and depth for DBRA
-	q_dec d4
-	q_loop 2 ; loop for each pixel line
-	q_push d3 ; save width
-	q_loop 3 ; loop for each word across
-	clr d2 ; clear mask
-	addq.l #2,a0 ; skip word for mask
-	q_loop 4,4 ; loop for each plane (x4)
-	bsr read_word ; read a word
-	move d0,(a0)+
-	or d0,d2 ; OR with mask
-	q_next 4 ; next plane
-	not d2 ; store mask
-	move d2,-10(a0)
-	q_next 3,d3 ; next word across
-	q_pop d3 ; next pixel line
-	q_next 2,d4
-	q_pop d7 ; next bitmap
-	q_next 1
-	q_push d6 ; close file
-	q_bdos f_close,4
-	endc
 
 	q_ret
-
-
-* ****************************
-* **						**
-* ** RX_BYTE - RECEIVE BYTE **
-* **						**
-* ****************************
-
-* Receives a byte from the IBM via the COM-LINK.
-
-* Entry: None
-* Exit:  D0 = byte received
-
-* Regs:  D0 and D1 corrupt.
-* Subr:  None
-
-	q_subr rx_byte
-
-q_init_m68_23:
-	btst #0,mfp_io
-	beq q_init_m68_23
-q_init_m68_24:
-	move sr,-(sp) ; save status register
-	or #$700,sr ; disable interrupts
-	clr d0 ; read byte
-	move.b #15,psg_select
-	move.b psg_read,d0
-	move.b #14,psg_select ; acknowledge
-	move.b psg_read,d1
-	bclr #5,d1
-	move.b d1,psg_write
-q_init_m68_25:
-	btst #0,mfp_io
-	bne q_init_m68_25
-q_init_m68_26:
-	bset #5,d1 ; clear ACK
-	move.b d1,psg_write
-	move (sp)+,sr ; restore status register
-
-	q_ret
-
-
-* ******************************
-* **						  **
-* ** RX_WORD - RECEIVE A WORD **
-* **						  **
-* ******************************
-
-* Receives a 68000 word from the com-link and decrements the byte counter.
-* Adds the bytes to chec checksum.
-
-* Entry: D5.L = byte counter
-*		 D6.B = checksum
-* Exit:  D0.B = byte
-*		 D5.L = D5.L-2
-
-* Regs: D0/D1/D5 corrupt.
-* Subr: ?
-
-	q_subr rx_word
-
-	bsr rx_byte ; receive high byte
-	add.b d0,d6
-	asl #8,d0
-	q_push d0
-	bsr rx_byte ; receive low byte
-	add.b d0,d6
-	or (sp)+,d0 ; combine bytes
-	subq.l #2,d5 ; two bytes received
-
-	q_ret return
-
-
-* ***************************************
-* **								   **
-* ** READ_BYTE - READ A BYTE FROM DISK **
-* **								   **
-* ***************************************
-
-* Reads a byte from the current file. Uses screen #2 as a disk buffer.
-
-* Entry: None
-* Exit:  None
-
-* Regs: ?
-* Subr: ?
-
-	q_subr read_byte
-
-	tst bytes_left(a6) ; anything in the buffer ?
-; Quelo: 	if <eq> then.s						no
-	bne.s q_init_m68_27
-	q_save_all fill ; buffer
-	pea other_screen
-	q_push.l #32768
-	q_push.w d6
-	q_bdos f_read,12
-	move d0,bytes_left(a6) ; set # bytes left in buffer
-	move.l #other_screen,io_ptr(a6) ; point to start of buffer
-	q_restore_all restore ; registers
-q_init_m68_27:
-	q_push.l a0 ; read byte from buffer
-	move.l io_ptr(a6),a0
-	move.b (a0)+,d0
-	move.l a0,io_ptr(a6)
-	q_dec bytes_left(a6)
-	q_pop.l a0
-
-	q_ret return
-
-
-* ********************************
-* **							**
-* ** READ_WORD - RECEIVE A WORD **
-* **							**
-* ********************************
-
-* Receives a 68000 word from the disk and incrments the byte counter.
-
-* Entry: D5.L = byte counter
-* Exit:  D0.B = byte
-*		 D5.L = D5.L+2
-
-* Regs: D0/D1/D5 corrupt.
-* Subr: ?
-
-	q_subr read_word
-
-	bsr read_byte ; receive high byte
-	asl #8,d0
-	q_push d0
-	bsr read_byte ; receive low byte
-	or (sp)+,d0 ; combine bytes
-	addq.l #2,d5 ; two bytes received
-
-	q_ret return
 
 
 * *************************************
@@ -695,95 +380,6 @@ q_init_m68_34:
 	jmp quiet ; silence music/effects
 
 
-* **********************************************
-* **										  **
-* ** CHECK_VARS - CHECK FOR VARIABLE OVERFLOW **
-* **										  **
-* **********************************************
-
-* Checks the no. of words used by each of the local variable areas and
-* displays a message if any are found.
-
-* Entry: None
-* Exit:  None
-
-* Regs: ?
-* Subr: ?
-
-	q_subr check_vars
-
-	st first(a6) ; print heading first time
-	lea local_vars(pc),a5 ; point to start of table
-q_init_m68_35:
-	move (a5)+,d0 ; fetch start of variables
-; Quelo: 		if <eq> then.s					end of list
-	bne.s q_init_m68_37
-	tst first(a6) ; any problems ?
-	q_ret ne ; no, return
-q_init_m68_39:
-	bra q_init_m68_39
-q_init_m68_40:
-q_init_m68_37:
-	cmp (a5)+,d0 ; overflow ?
-; Quelo: 		if <lo> then.s					yes
-	bhs.s q_init_m68_41
-	tst first(a6) ; first entry ?
-; Quelo: 			if <ne> then.s				yes
-	beq.s q_init_m68_43
-	pea text1(pc) ; print heading
-	q_bdos c_conws,6
-	clr first(a6)
-q_init_m68_43:
-	q_push.l a5 ; print name of module
-	q_bdos c_conws,6
-	pea text2(pc) ; CRLF
-	q_bdos c_conws,6
-q_init_m68_41:
-q_init_m68_45:
-	tst.b (a5)+
-	bne q_init_m68_45
-q_init_m68_46:
-	move a5,d0 ; align on word
-	btst #0,d0
-; Quelo: 		if <ne> then.s
-	beq.s q_init_m68_47
-	q_inc.l a5
-q_init_m68_47:
-	bra q_init_m68_35
-q_init_m68_36:
-
-
-* ****************************************
-* **									**
-* ** TRACE_IT - TRACE EXCEPTION HANDLER **
-* **									**
-* ****************************************
-
-* This routine is called every instruction when trace is enabled.
-
-* Entry: None
-* Exit:  None
-
-* Regs: ?
-* Subr: ?
-
-	q_subr trace_it
-
-	ifne 0
-	cmp #$2e10,watch_point ; changed ?
-; Quelo: 	if <ne> then.s						yes
-	beq.s q_init_m68_49
-	tst.l vars+debug_data ; already flagged ?
-; Quelo: 		if <eq> then.s
-	bne.s q_init_m68_51
-	move.l 2(sp),vars+debug_data
-q_init_m68_51:
-q_init_m68_49:
-	endc
-
-	rte ; return from exception
-
-
 * **** LOCAL DATA ****
 
 * List of variables to reset (clear).
@@ -886,9 +482,7 @@ reset_table:
 
 	ds.b 256-(*-new_game) ; pad out to 256 bytes
 
-* Table of local variable data.
-
-local_vars:
+* Sizes of the local variable areas (exported for build.py).
 
 	size vector
 	size init
@@ -916,28 +510,22 @@ local_vars:
 	size options
 	size effects
 	size auto
-	dc.w 0
 
-* Text messages.
-
-text1: dc.b 27,'E',27,'HVARIABLE OVERFLOW:',10,13,10,0
-text2: dc.b 10,13,0
-
-* Disk file names
+* Disk file names (QDOS names on the game device).
 
 cockpit_file:
-	dc.b "cockpit.pc1",0
+	dc.b "cockpit_pc1",0
 textscr_file:
-	dc.b "textscr.pc1",0
+	dc.b "textscr_pc1",0
 texture_file:
-	dc.b "texture.pc1",0
+	dc.b "texture_pc1",0
 obj_data_file:
-	dc.b "objects.img",0
+	dc.b "objects_img",0
 bitmaps_file:
-	dc.b "bitmaps.img",0
+	dc.b "bitmaps_img",0
 dust_cos_file:
-	dc.b "dcos.dat",0
+	dc.b "dcos_dat",0
 dust_sin_file:
-	dc.b "dsin.dat",0
+	dc.b "dsin_dat",0
 logo_file:
-	dc.b "logo.pc1",0
+	dc.b "logo_pc1",0

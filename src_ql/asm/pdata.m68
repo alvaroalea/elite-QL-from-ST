@@ -18,12 +18,13 @@
 	include "bitlist.m68"
 
 	xref get_planet_info,sqrt,fx,invert_icon,g_lock_on,l_lock_on
+	xref st_palette,qg_mapx,qg_mapy,qg_draw,qg_span_copy ; QL
 	xref build_name,str_copy,str_cat,print_centre,prepare_text,buy_cargo
 	xref sell_cargo,equip_ship,galactic_chart,local_chart,status,init_cursor
 	xref print_string,wait,clear_input,print_number,text_colour,locate
 	xref print_table,funny_str,texture,draw_screen,set_colour,plotxy
 	xref launch,disk,find_planet,home_cursor,market_prices
-	xref inventory,line,getrandx,dot_to_addr,monst,bit_masks,wait_key
+	xref inventory,line,getrandx,wait_key
 	xref find_bitmap,put_bitmap,find_table,str_len,build_number,options
 
 * ---- LOCAL CONSTANTS ----
@@ -280,7 +281,7 @@ q_pdata_m68_5:
 	lsr.b #5,d0
 	and #7,d0
 	lea inhab_palette(pc),a0 ; set palette
-	lea palette,a1
+	lea st_palette,a1 ; QL: palette shadow
 	q_inc d0
 	mulu #6,d0
 	move 0(a0),d1
@@ -575,59 +576,56 @@ q_pdata_m68_10:
 
 	q_subr planet_line
 
-	movem d0-d2,-(sp) ; save registers
+* QL: copies the span pixel by pixel in Mode 8 from the texture (in the
+* other buffer) with QG_SPAN_COPY. ST coordinates are mapped by QG_MAPX /
+* QG_MAPY; the source keeps the destination's QL offset.
+
+	movem.l d0-d7/a0-a5,-(sp) ; save registers
 	movem d4-d6,xl(a6) ; store coordinates
-	move xl(a6),d0 ; calculate screen address (real)
-	move yc(a6),d1
+	move xl(a6),d0 ; destination left (QL)
 	add #planet_x,d0
-	add #planet_y,d1
-	jsr dot_to_addr
-	move.l a0,a1
-	and #15,d0 ; calculate output bit #
-	eor #15,d0
-	move d0,d2
-	move xl(a6),d0 ; calculate texture screen address
-	move yc(a6),d1
+	jsr qg_mapx
+	move d0,d7
+	move xl(a6),d0 ; source x offset
 	add circle_x(a6),d0
-	add circle_y(a6),d1
-	jsr dot_to_addr
-	move.l a0,d1
-	move.l flip_screen(a6),d7
-	eor.l d7,d1
-	move.l d1,a0
-	and #15,d0 ; calculate input bit #
-	eor #15,d0
-	move xr(a6),d7 ; calculate width
-	sub xl(a6),d7
-	q_loop 1 ; loop for each pixel
-	moveq #6,d6 ; repeat for each plane
-q_pdata_m68_13:
-	move (a0,d6),d1 ; fetch input data word
-	move (a1,d6),d3 ; fetch output data word
-	bclr d2,d3 ; clear current bit
-	btst d0,d1 ; bit set ?
-; Quelo: 			if <ne> then.s				yes
-	beq.s q_pdata_m68_15
-	bset d2,d3 ; set output data bit
-q_pdata_m68_15:
-	move d3,(a1,d6) ; store new bit
-	subq #2,d6 ; next plane
-	bpl q_pdata_m68_13
-q_pdata_m68_14:
-	q_dec d0 ; next pixel
-; Quelo: 		if <mi> then.s
-	bpl.s q_pdata_m68_17
-	and #15,d0
-	addq.l #8,a0
-q_pdata_m68_17:
-	q_dec d2
-; Quelo: 		if <mi> then.s
-	bpl.s q_pdata_m68_19
-	and #15,d2
-	addq.l #8,a1
-q_pdata_m68_19:
-	q_next 1 ; next pixel
-	movem (sp)+,d0-d2 ; restore registers
+	jsr qg_mapx
+	sub d7,d0
+	move d0,d3
+	move xr(a6),d0 ; destination right
+	add #planet_x+1,d0
+	jsr qg_mapx
+	subq #1,d0
+	cmp d7,d0
+	bge.s q_pdata_m68_ql1
+	move d7,d0
+q_pdata_m68_ql1:
+	move d0,d2
+	move yc(a6),d1 ; destination rows
+	add #planet_y+1,d1
+	jsr qg_mapy
+	subq #1,d1
+	move d1,d5
+	move yc(a6),d1
+	add #planet_y,d1
+	jsr qg_mapy
+	move yc(a6),d4 ; source row offset
+	add circle_y(a6),d4
+	exg d1,d4
+	jsr qg_mapy
+	exg d1,d4
+	sub d1,d4
+	cmp d1,d5 ; at least one row
+	bge.s q_pdata_m68_ql2
+	move d1,d5
+q_pdata_m68_ql2:
+	move.l scr_base(a6),d0 ; texture buffer
+	move.l flip_screen(a6),d6
+	eor.l d6,d0
+	move.l d0,a5
+	move d7,d0
+	lea qg_span_copy,a3
+	jsr qg_draw
+	movem.l (sp)+,d0-d7/a0-a5 ; restore registers
 
 	q_ret return
 

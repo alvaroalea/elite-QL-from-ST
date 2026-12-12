@@ -1,0 +1,605 @@
+	include "common.def"
+; QLOS - Sinclair QL host interface (new module for the QL port).
+;
+; The game image is loaded and relocated by the C host (host/host.c), which
+; jumps to QL_ENTRY with A0 = host service table. This module:
+;
+;   - gives the game QDOS services with register arguments: files on the
+;     game's device with QDOS error codes (QL_OPEN, QL_READ, QL_WRITE,
+;     QL_CLOSE, QL_DIR_FIRST, QL_DIR_NEXT), QL_EXIT, QL_RANDOM and
+;     QL_SET_PALETTE (the original GEMDOS, BIOS and XBIOS calls);
+;   - replaces the ST hardware the game touched directly: frame clock, PSG
+;     (through the QL sound card found by the host) and the keyboard ACIA
+;     (the QL keyboard matrix is turned into the game's ST scan codes);
+;   - calls host services on the host's C stack (HOST_CALL).
+;
+; Host table offsets must match struct ql_host in host/host.h.
+
+	include "macros.m68"
+
+	xref elite,vblank,key_change,vars,qg_init,qg_palette,qg_temps,qg_temps_end,qg_temps_count
+
+ht_version: equ 0 ; host table layout version (2)
+ht_exit: equ 4 ; void exit(long code)
+ht_open: equ 8 ; long open(char *name, long mode): channel or QDOS error
+ht_read: equ 12 ; long read(long channel, void *buffer, long length)
+ht_write: equ 16 ; long write(long channel, void *buffer, long length)
+ht_close: equ 20 ; long close(long channel)
+ht_dir_first: equ 24 ; long dir_first(char *ext, char *entry)
+ht_dir_next: equ 28 ; long dir_next(char *entry)
+ht_keys: equ 32 ; void keys(unsigned char *rows)
+ht_psg_desc: equ 36 ; data: psg_desc_t * (0 = no sound card)
+ht_psg_k: equ 40 ; data: PSG clock / 2 MHz in 4.12 fixed point
+ht_game_vbl: equ 44 ; data, set by the game: 50 Hz entry point (hostasm.s)
+ht_game_base: equ 48 ; data, set by the host: load address of the image
+ht_mouse: equ 52 ; long mouse(short move[3]): dx, dy, buttons; 0 = no mouse
+ht_dual: equ 56 ; data, set by the host: system variables if Minerva's dual screen is used, else 0
+
+psg_desc_id: equ 0 ; psg_desc_t fields (qlsound/include/psg.h)
+psg_desc_write: equ 8
+psg_desc_base: equ 12
+psg_id_qsound: equ 3
+
+	section text,code
+
+* ******************************************
+* **									  **
+* ** QL_ENTRY - ENTRY POINT FROM THE HOST **
+* **									  **
+* ******************************************
+
+* Entry: A0 = ptr: host service table
+*		 SP = host stack (reused by HOST_CALL)
+* Exit:  Never returns (the host is left through HT_EXIT)
+
+	q_subr ql_entry,global
+
+	move.l a0,ql_host
+	lea -16(sp),a1 ; keep the host's return frame intact
+	move.l a1,ql_host_sp
+	move.l #ql_vbl,ht_game_vbl(a0) ; hook the 50 Hz poll
+	move.l #st_screen,ql_buf1 ; game screens: two RAM buffers copied
+	move.l #other_screen,ql_buf2 ; to $20000, or Minerva's two screens
+	move.l ht_dual(a0),d0
+	beq.s .single
+	move.l #$20000,ql_buf1
+	move.l #$28000,ql_buf2
+.single:
+	jsr qg_init ; Mode 8 tables and colours (D0 = dual screen sysvars)
+	jmp elite
+
+
+* *************************************************
+* **											 **
+* ** HOST_CALL - CALL A HOST SERVICE (C FUNCTION) **
+* **											 **
+* *************************************************
+
+* Calls a C function of the host table on the host stack. Must not be
+* used from the 50 Hz interrupt.
+
+* Entry: D0.W = table offset
+*		 D1-D4 = up to four long arguments
+* Exit:  D0.L = result
+
+* Regs:  Only D0 changed.
+
+	q_subr host_call,global
+
+	movem.l d1-d7/a0-a6,-(sp)
+	move.l sp,ql_game_sp
+	move.l ql_host_sp,sp
+	move.l d4,-(sp)
+	move.l d3,-(sp)
+	move.l d2,-(sp)
+	move.l d1,-(sp)
+	move.l ql_host,a0
+	move.l (a0,d0.w),a0
+	jsr (a0)
+	move.l ql_game_sp,sp
+	movem.l (sp)+,d1-d7/a0-a6
+	rts
+
+
+* *****************************************
+* **									 **
+* ** QL_VBL - 50 HZ ENTRY FROM THE HOST **
+* **									 **
+* *****************************************
+
+* Called by the host's polled task on its own stack, all registers saved.
+
+	q_subr ql_vbl
+
+	addq.l #1,st_frclock ; ST frame clock (_frclock)
+	tst.b ql_vbl_on ; game VBLANK installed ?
+	beq.s .done
+	st ql_in_irq
+	lea qg_temps,a0 ; QLGFX temporaries may be in use by the game
+	move.w qg_temps_count,d0
+.save:
+	move.w (a0)+,-(sp)
+	dbra d0,.save
+	jsr vblank
+	lea qg_temps_end,a0
+	move.w qg_temps_count,d0
+.restore:
+	move.w (sp)+,-(a0)
+	dbra d0,.restore
+	sf ql_in_irq
+.done:
+	rts
+
+
+* *********************************************
+* **										 **
+* ** QL_OPEN - OPEN A FILE ON THE GAME DEVICE **
+* **										 **
+* *********************************************
+
+* Opens a file on the device that holds the game (the host adds the device
+* name). Replaces GEMDOS Fopen and Fcreate.
+
+* Entry: A0 = ptr: QDOS file name without the device ("cockpit_pc1")
+*		 D1 = 0: open to read, 1: create (overwrite an old file)
+* Exit:  D0.L = channel ID (positive) or QDOS error (negative)
+
+* Regs:  Only D0 changed.
+
+	q_subr ql_open,global
+
+	movem.l d1-d2,-(sp)
+	move.l d1,d2
+	move.l a0,d1
+	moveq #ht_open,d0
+	bsr host_call
+	movem.l (sp)+,d1-d2
+	rts
+
+
+* ****************************************
+* **									**
+* ** QL_READ, QL_WRITE - FILE TRANSFER **
+* **									**
+* ****************************************
+
+* Entry: D1.L = channel ID
+*		 A0 = ptr: buffer
+*		 D2.L = no. bytes
+* Exit:  D0.L = no. bytes moved (QL_READ: 0 at end of file) or QDOS error
+
+* Regs:  Only D0 changed.
+
+	q_subr ql_read,global
+
+	moveq #ht_read,d0
+	bra.s ql_io
+
+	q_subr ql_write,global
+
+	moveq #ht_write,d0
+ql_io:
+	movem.l d2-d3,-(sp)
+	move.l d2,d3
+	move.l a0,d2
+	bsr host_call
+	movem.l (sp)+,d2-d3
+	rts
+
+
+* *******************************
+* **						   **
+* ** QL_CLOSE - CLOSE A FILE **
+* **						   **
+* *******************************
+
+* Entry: D1.L = channel ID
+* Exit:  D0.L = 0 or QDOS error
+
+* Regs:  Only D0 changed.
+
+	q_subr ql_close,global
+
+	moveq #ht_close,d0
+	bra host_call
+
+
+* ************************************************
+* **											**
+* ** QL_DIR_FIRST, QL_DIR_NEXT - LIST FILES	 **
+* **											**
+* ************************************************
+
+* Lists the files "<name>_<ext>" on the game device (GEMDOS Fsfirst/Fsnext).
+* The entry gets the name in capitals at +0 (0-terminated, up to 8
+* characters) and the QDOS file name without the device at +10.
+
+* Entry: A0 = ptr: extension ("cdr", QL_DIR_FIRST only)
+*		 A1 = ptr: entry buffer (36 bytes)
+* Exit:  D0.L = 0, or ERR.NF (-7): no file, ERR.EF (-10): no more files
+
+* Regs:  Only D0 changed.
+
+	q_subr ql_dir_first,global
+
+	movem.l d1-d2,-(sp)
+	move.l a0,d1
+	move.l a1,d2
+	moveq #ht_dir_first,d0
+	bsr host_call
+	movem.l (sp)+,d1-d2
+	rts
+
+	q_subr ql_dir_next,global
+
+	move.l d1,-(sp)
+	move.l a1,d1
+	moveq #ht_dir_next,d0
+	bsr host_call
+	move.l (sp)+,d1
+	rts
+
+
+* ***********************************
+* **							   **
+* ** QL_EXIT - LEAVE THE GAME	**
+* **							   **
+* ***********************************
+
+* Returns to QDOS: the host removes its 50 Hz task and the mouse interrupt,
+* silences the sound card, restores the screen and removes the job. Used
+* by "Quit program", the Novella protection and the anti-hack check
+* instead of the ST reset.
+
+	q_subr ql_exit,global
+
+	moveq #0,d1
+	moveq #ht_exit,d0
+	bra host_call ; never returns
+
+
+* *********************************************
+* **										 **
+* ** QL_SET_PALETTE - SELECT THE QL COLOURS **
+* **										 **
+* *********************************************
+
+* Takes the 16-word ST palette of a screen file (XBIOS Setpalette): keeps it
+* in ST_PALETTE and maps it to the QL colours used by the following drawing.
+
+* Entry: A0 = ptr: 16 ST colour words
+* Exit:  None
+
+* Regs:  All preserved.
+
+	q_subr ql_set_palette,global
+
+	movem.l d0/a0-a1,-(sp)
+	lea st_palette,a1
+	moveq #16-1,d0
+.copy:
+	move.w (a0)+,(a1)+
+	dbra d0,.copy
+	movem.l (sp)+,d0/a0-a1
+	jmp qg_palette
+
+
+* *************************************
+* **								 **
+* ** QL_RANDOM - 24-BIT RANDOM NUMBER **
+* **								 **
+* *************************************
+
+* Exit:  D0.L = random number (0..$FFFFFF), seeded by the frame clock
+
+* Regs:  Only D0 changed.
+
+	q_subr ql_random,global
+
+	move.l ql_seed,d0 ; linear congruential generator
+	add.l st_frclock,d0
+	mulu #25173,d0
+	add.l #13849,d0
+	move.l d0,ql_seed
+	and.l #$ffffff,d0
+	rts
+
+
+* *************************************************
+* **											 **
+* ** QL_KEYSCAN - READ THE QL KEYBOARD MATRIX	**
+* **											 **
+* *************************************************
+
+* Reads the eight KEYROW rows (once per 50 Hz frame at most) and feeds the
+* changes to KEY_CHANGE as ST make/break scan codes.
+
+* Entry: A6 = ptr: game variables
+* Exit:  None
+
+* Regs:  All preserved.
+
+	q_subr ql_keyscan,global
+
+	tst.b ql_in_irq ; never from the interrupt (IPC)
+	bne .exit
+	movem.l d0-d7/a0-a2,-(sp)
+	move.l st_frclock,d0
+	cmp.l ql_last_scan,d0 ; already scanned this frame ?
+	beq .done
+	move.l d0,ql_last_scan
+	lea ql_rows,a0
+	move.l a0,d1
+	moveq #ht_keys,d0
+	bsr host_call
+	lea ql_rows,a0
+	lea ql_old_rows,a1
+	lea ql_scan_codes(pc),a2
+	moveq #0,d7 ; row
+.row:
+	move.b (a0,d7.w),d5 ; new state
+	move.b (a1,d7.w),d6 ; old state
+	move.b d5,(a1,d7.w)
+	eor.b d5,d6 ; changed bits
+	beq.s .next_row
+	moveq #0,d4 ; bit
+.bit:
+	btst d4,d6
+	beq.s .next_bit
+	move.w d7,d0 ; scan code for row*8+bit
+	lsl.w #3,d0
+	add.w d4,d0
+	moveq #0,d1
+	move.b (a2,d0.w),d1
+	beq.s .next_bit
+	bsr ql_translate
+	btst d4,d5 ; pressed ?
+	bne.s .press
+	bset #7,d1 ; break code
+.press:
+	movem.l d4-d7/a0-a2,-(sp)
+	jsr key_change
+	movem.l (sp)+,d4-d7/a0-a2
+.next_bit:
+	addq.w #1,d4
+	cmp.w #8,d4
+	blo.s .bit
+.next_row:
+	addq.w #1,d7
+	cmp.w #8,d7
+	blo.s .row
+	bsr ql_mouse ; hardware mouse (QIMSI, mICE, QIMI)
+.done:
+	movem.l (sp)+,d0-d7/a0-a2
+.exit:
+	rts
+
+* Feeds the hardware mouse to the game as the ST IKBD mouse packets did
+* (PROCESS_MOUSE): relative movement into MOVE_X/MOVE_Y and the buttons into
+* key states $77 (left) and $78 (right). A6 = game variables.
+
+ql_mouse:
+	lea ql_move,a0
+	move.l a0,d1
+	moveq #ht_mouse,d0
+	bsr host_call
+	tst.l d0 ; mouse present ?
+	beq.s .x
+	lea ql_move,a0
+	move.w (a0)+,d0 ; x movement
+	add.w d0,move_x(a6)
+	move.w (a0)+,d0 ; y movement
+	add.w d0,move_y(a6)
+	move.w (a0),d0 ; buttons
+	clr.b key_states+$77(a6)
+	clr.b key_states+$78(a6)
+	btst #0,d0 ; left ?
+	beq.s .r
+	st key_states+$77(a6)
+.r:
+	btst #1,d0 ; right ?
+	beq.s .x
+	st key_states+$78(a6)
+.x:
+	rts
+
+* Translate QL combinations to ST keys: SHIFT+F1..F5 = F6..F10,
+* CTRL+LEFT = Backspace. Entry/exit D1 = ST scan code (D0 corrupt).
+
+ql_translate:
+	cmp.b #$3b,d1 ; F1..F5 ?
+	blo.s .ctrl
+	cmp.b #$3f,d1
+	bhi.s .ctrl
+	btst #0,ql_rows+7 ; SHIFT held ?
+	beq.s .x
+	addq.b #5,d1
+	rts
+.ctrl:
+	cmp.b #$4b,d1 ; left cursor ?
+	bne.s .x
+	btst #1,ql_rows+7 ; CTRL held ?
+	beq.s .x
+	moveq #$0e,d1 ; Backspace
+.x:
+	rts
+
+* ST scan code for each QL key, indexed by KEYROW row*8+bit.
+
+ql_scan_codes:
+	dc.b $3e,$3b,$06,$3c,$3d,$3f,$05,$08 ; row 0: F4 F1 5 F2 F3 F5 4 7
+	dc.b $1c,$4b,$48,$01,$4d,$2b,$39,$50 ; row 1: ENTER LEFT UP ESC RIGHT \ SPACE DOWN
+	dc.b $1b,$2c,$34,$2e,$30,$29,$32,$28 ; row 2: ] Z . C B pound M '
+	dc.b $1a,$3a,$25,$1f,$21,$0d,$22,$27 ; row 3: [ CAPS K S F = G ;
+	dc.b $26,$04,$23,$02,$1e,$19,$20,$24 ; row 4: L 3 H 1 A P D J
+	dc.b $0a,$11,$17,$0f,$13,$0c,$15,$18 ; row 5: 9 W I TAB R - Y O
+	dc.b $09,$03,$07,$10,$12,$0b,$14,$16 ; row 6: 8 2 6 Q E 0 T U
+	dc.b $2a,$1d,$38,$2d,$2f,$35,$31,$33 ; row 7: SHIFT CTRL ALT X V / N ,
+
+
+* ***************************************************
+* **											   **
+* ** QL_PSG_WRITE - WRITE A PSG REGISTER (QL CARD) **
+* **											   **
+* ***************************************************
+
+* Replaces the ST PSG write. Keeps a shadow of the 16 registers (the game
+* reads back the mixer) and rescales tone, noise and envelope periods from
+* the ST's 2 MHz clock to the card's clock.
+
+* Entry: D0 = register (0..15)
+*		 D1 = value
+* Exit:  None
+
+* Regs:  All preserved.
+
+	q_subr ql_psg_write,global
+
+	movem.l d0-d3/a0-a2,-(sp)
+	and.w #15,d0
+	lea ql_psg_shadow,a0
+	move.b d1,(a0,d0.w)
+	cmp.w #14,d0 ; I/O ports: not on the QL card
+	bhs .done
+	move.l ql_host,a1
+	move.l ht_psg_desc(a1),d2 ; sound card ?
+	beq .done
+	cmp.w #6,d0
+	blo.s .tone
+	beq.s .noise
+	cmp.w #7,d0
+	beq.s .mixer
+	cmp.w #11,d0
+	beq.s .envelope
+	cmp.w #12,d0
+	beq.s .envelope
+	bsr .out ; volumes and envelope shape
+	bra .done
+.mixer:
+	and.b #$3f,d1 ; both I/O ports as inputs
+	bsr .out
+	bra .done
+.noise:
+	moveq #31,d2
+	and.b d1,d2
+	beq.s .noise_out
+	mulu ht_psg_k+2(a1),d2
+	add.l #$800,d2
+	lsr.l #8,d2
+	lsr.l #4,d2
+	bne.s .noise_clamp
+	moveq #1,d2
+.noise_clamp:
+	cmp.l #31,d2
+	bls.s .noise_out
+	moveq #31,d2
+.noise_out:
+	move.b d2,d1
+	bsr .out
+	bra .done
+.tone:
+	bclr #0,d0 ; fine register of the pair
+	moveq #0,d2
+	move.b 1(a0,d0.w),d2
+	and.w #15,d2
+	lsl.w #8,d2
+	move.b (a0,d0.w),d2
+	move.l #4095,d3
+	bsr .scale
+	move.b d2,d1 ; fine
+	bsr .out
+	addq.w #1,d0
+	lsr.w #8,d2 ; coarse
+	move.b d2,d1
+	bsr .out
+	bra .done
+.envelope:
+	moveq #0,d2
+	move.b 12(a0),d2
+	lsl.w #8,d2
+	move.b 11(a0),d2
+	move.l #65535,d3
+	bsr .scale
+	moveq #11,d0
+	move.b d2,d1
+	bsr .out
+	moveq #12,d0
+	lsr.w #8,d2
+	move.b d2,d1
+	bsr .out
+	bra.s .done
+
+* D2.L = period (0 stays 0), D3.L = maximum; result in D2.
+
+.scale:
+	tst.l d2
+	beq.s .scaled
+	mulu ht_psg_k+2(a1),d2
+	add.l #$800,d2
+	lsr.l #8,d2
+	lsr.l #4,d2
+	bne.s .scale_max
+	moveq #1,d2
+.scale_max:
+	cmp.l d3,d2
+	bls.s .scaled
+	move.l d3,d2
+.scaled:
+	rts
+
+* Write register D0 = value D1 to the card (D0-D1 preserved).
+
+.out:
+	movem.l d0-d2/a0-a2,-(sp)
+	move.l ht_psg_desc(a1),a2
+	cmp.l #psg_id_qsound,psg_desc_id(a2)
+	bne.s .c_writer
+	move.l psg_desc_base(a2),a0 ; QSound: 6821 PIA, AY-3-8912
+	move.b d0,(a0) ; register to port A
+	move.b #$0f,2(a0) ; BC1 = BDIR = 1: latch address
+	move.b #$0a,2(a0) ; inactive
+	move.b d1,(a0) ; value
+	move.b #$0e,2(a0) ; BDIR = 1: write
+	move.b #$0a,2(a0)
+	bra.s .out_done
+.c_writer:
+	and.l #$ff,d1 ; writer(desc, reg, value) in C
+	move.l d1,-(sp)
+	ext.l d0
+	move.l d0,-(sp)
+	move.l a2,-(sp)
+	move.l psg_desc_write(a2),a0
+	jsr (a0)
+	lea 12(sp),sp
+.out_done:
+	movem.l (sp)+,d0-d2/a0-a2
+	rts
+
+.done:
+	movem.l (sp)+,d0-d3/a0-a2
+	rts
+
+
+* ---- DATA AND BUFFERS ----
+
+	section qlbss,bss
+
+	xdef st_palette,st_frclock,ql_psg_shadow,ql_buf1,ql_buf2
+	xref st_screen,other_screen
+	xdef ql_vbl_on,ql_in_irq
+
+ql_host: ds.l 1 ; host service table
+ql_host_sp: ds.l 1 ; host stack for HOST_CALL
+ql_game_sp: ds.l 1 ; game stack saved by HOST_CALL
+ql_seed: ds.l 1 ; Random seed
+ql_last_scan: ds.l 1 ; frame of the last keyboard scan
+st_frclock: ds.l 1 ; ST _frclock
+st_palette: ds.w 16 ; palette of the shown screen (ST format, colour effects)
+ql_psg_shadow: ds.b 16 ; PSG register shadow
+ql_move: ds.w 3 ; mouse dx, dy, buttons (host)
+ql_rows: ds.b 8 ; KEYROW rows, this scan
+ql_old_rows: ds.b 8 ; KEYROW rows, previous scan
+ql_vbl_on: ds.b 1 ; flag: game VBLANK installed
+ql_in_irq: ds.b 1 ; flag: inside the 50 Hz hook
+ql_buf1: ds.l 1 ; the game's first screen (physbase)
+ql_buf2: ds.l 1 ; the game's second screen
